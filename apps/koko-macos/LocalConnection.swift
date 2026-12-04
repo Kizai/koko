@@ -53,7 +53,7 @@ func agentAccessTitle(_ scope: String) -> String {
 }
 
 private struct PeerDescription: Decodable {
-    var kind = "agent"
+    let kind: String
     let name: String
     let scope: String
 }
@@ -181,6 +181,7 @@ struct RemoteAction: Codable {
     var hevc: Bool? = nil
     var chroma444: Bool? = nil
     var feedback: Bool? = nil
+    var timestamps: Bool? = nil
     var level: Int? = nil
     var events: [RemotePointerEvent]? = nil
     var sourceOS: String? = nil
@@ -193,7 +194,7 @@ struct RemoteAction: Codable {
     var approved: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
-        case action, transfer, paths, x, y, key, text, display, edge, quality, fps, audio, hevc, chroma444, feedback, level, events, format, cursor
+        case action, transfer, paths, x, y, key, text, display, edge, quality, fps, audio, hevc, chroma444, feedback, timestamps, level, events, format, cursor
         case actor, approved
         case maxNodes = "max_nodes"
         case sourceOS = "source_os"
@@ -228,6 +229,7 @@ private struct RemoteReply: Codable {
     var rttMS: Int? = nil
     var direct: Bool? = nil
     var video: Bool? = nil
+    var maxVideoEdge: Int? = nil
     var width: Int? = nil
     var height: Int? = nil
     var format: String? = nil
@@ -248,6 +250,7 @@ private struct RemoteReply: Codable {
         case level, muted
         case app, nodes, truncated, reason, text, paths, path, outbox, offers
         case clipboardStream = "clipboard_stream"
+        case maxVideoEdge = "max_video_edge"
         case rttMS = "rtt_ms"
         case hostName = "host_name"
     }
@@ -424,7 +427,7 @@ private final class RemoteChannel {
 
 @MainActor
 final class LocalConnection: ObservableObject {
-    static let frameRates = [30, 60, 90, 120, 144, 165, 240]
+    static let frameRates = [30, 60, 90, 100, 120, 144, 165, 240]
     @Published var listenPort = UserDefaults.standard.string(forKey: "listenPort") ?? "27688"
     @Published var inviteInput = ""
     @Published var partnerDeviceID = ""
@@ -759,7 +762,7 @@ final class LocalConnection: ObservableObject {
         }
     }
 
-    private func updatePairingStatus(_ line: String) {
+    func updatePairingStatus(_ line: String) {
         guard !stopRequested else { return }
         switch line {
         case "Pointer closed":
@@ -865,9 +868,11 @@ final class LocalConnection: ObservableObject {
                     NSApp.requestUserAttention(.criticalRequest)
                 }
             } else if line.hasPrefix("Agent session: ") {
+                // The daemon identifies the kind in the line prefix. Its JSON only contains name and scope.
+                struct SessionDetails: Decodable { let name: String; let scope: String }
                 let fields = line.dropFirst("Agent session: ".count).split(separator: " ", maxSplits: 1)
                 if fields.count == 2,
-                   let peer = try? JSONDecoder().decode(PeerDescription.self, from: Data(fields[1].utf8)) {
+                   let peer = try? JSONDecoder().decode(SessionDetails.self, from: Data(fields[1].utf8)) {
                     agentSession = AgentSession(fingerprint: String(fields[0]), name: peer.name, scope: peer.scope)
                     agentAllowances = []
                     pendingPair = nil
@@ -952,7 +957,7 @@ final class LocalConnection: ObservableObject {
                                          width: mode?.pixelWidth ?? display.width, height: mode?.pixelHeight ?? display.height)
                 }
                 let ordered = displays.filter { $0.id == main } + displays.filter { $0.id != main }
-                return RemoteReply(status: "displays", clipboard: true, hostName: localHostName, displays: ordered, video: true,
+                return RemoteReply(status: "displays", clipboard: true, hostName: localHostName, displays: ordered, video: true, maxVideoEdge: 8192,
                                    clipboardStream: true, outbox: true)
             case "video":
                 guard let display = action.display, let edge = action.edge, let quality = action.quality,
@@ -965,7 +970,7 @@ final class LocalConnection: ObservableObject {
                 Task { await streamDesktopVideo(settings, socket: socket) }
             case "audio":
                 guard let socket = action.videoSocket else { throw DesktopError.invalidCommand }
-                Task { await streamDesktopAudio(socket: socket) }
+                Task { await streamDesktopAudio(socket: socket, timestamps: action.timestamps == true, feedback: action.feedback == true) }
             case "audio_volume":
                 let state = action.level.map { HostAudioVolume.write(level: $0) } ?? HostAudioVolume.read()
                 return RemoteReply(status: "audio_volume", level: state.level, muted: state.muted)
@@ -1655,6 +1660,8 @@ final class LocalConnection: ObservableObject {
                     size = try videoSurface.setHEVCFormat(bytes)
                 case .streamInfo:
                     videoSurface.setStreamInfo(bytes)
+                    let info = videoSurface.info
+                    if videoInfo != info { videoInfo = info }
                 case .audioFormat, .audioFrame:
                     // Decoded on VideoReceiver's reader queue; audio never enters this loop.
                     continue

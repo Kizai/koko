@@ -17,9 +17,11 @@ tempfile.workspace = true
 [target.'cfg(windows)'.dependencies]
 base64.workspace = true
 koko-capture.workspace = true
-tokio = { workspace = true, features = ["signal"] }
+koko-p2p.workspace = true
+tokio = { workspace = true, features = ["net", "signal"] }
 windows = { version = "0.62.2", features = [
     "Win32_Security",
+    "Win32_System_DataExchange",
     "Win32_System_JobObjects",
     "Win32_System_Pipes",
     "Win32_System_SystemInformation",

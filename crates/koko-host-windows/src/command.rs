@@ -15,6 +15,7 @@ pub enum Command<'a> {
     Approve(u64, Option<Scope>),
     Remember(u64, Option<Scope>),
     Decline(u64),
+    EndSession,
     EndAgent,
     StopAgent,
     ResumeAgent,
@@ -46,6 +47,7 @@ impl Command<'_> {
                 s
             }
             Decline(id) => format!("decline {id}"),
+            EndSession => "end-session".into(),
             EndAgent => "end-agent".into(),
             StopAgent => "stop-agent".into(),
             ResumeAgent => "resume-agent".into(),

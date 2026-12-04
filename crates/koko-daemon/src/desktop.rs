@@ -309,15 +309,19 @@ impl RemoteHost {
                     let _ = send.finish();
                     continue;
                 }
-                Ok(command @ (RemoteCommand::Video { .. } | RemoteCommand::Audio)) => {
+                Ok(command @ (RemoteCommand::Video { .. } | RemoteCommand::Audio { .. })) => {
                     // Frame acknowledgements arrive on the rest of the request stream.
-                    let feedback = matches!(command, RemoteCommand::Video { feedback: true, .. })
-                        .then_some((body, recv));
+                    let feedback = matches!(
+                        command,
+                        RemoteCommand::Video { feedback: true, .. }
+                            | RemoteCommand::Audio { feedback: true, .. }
+                    )
+                    .then_some((body, recv));
                     let auth = authorization.clone();
                     let conn = connection.clone();
                     let app = self.app_desktop.clone();
                     #[cfg(any(unix, windows))]
-                    let slot = if matches!(command, RemoteCommand::Audio) {
+                    let slot = if matches!(command, RemoteCommand::Audio { .. }) {
                         self.audio.clone()
                     } else {
                         self.video.clone()
@@ -337,6 +341,7 @@ impl RemoteHost {
                                 #[cfg(any(unix, windows))]
                                 slot,
                                 &mut send,
+                                &conn,
                                 feedback,
                             ) => {
                                 let _ = result;
@@ -518,6 +523,7 @@ impl RemoteHost {
         peer: EndpointId,
         slot: Arc<MediaSlot>,
         send: &mut SendStream,
+        connection: &Connection,
         feedback: Option<(Vec<u8>, RecvStream)>,
     ) -> Result<(), AcceptError> {
         if !valid_remote_command(&command) {
@@ -526,7 +532,14 @@ impl RemoteHost {
         let Some(app) = app else {
             return send_video_error(send, "desktop_unavailable").await;
         };
-        let is_audio = matches!(command, RemoteCommand::Audio);
+        let is_audio = matches!(command, RemoteCommand::Audio { .. });
+        let datagrams = matches!(
+            command,
+            RemoteCommand::Audio {
+                datagrams: true,
+                ..
+            }
+        ) && connection.max_datagram_size().is_some();
         let busy = if is_audio { "audio_busy" } else { "video_busy" };
         // The same controller switching display or settings ends its old stream at once.
         let Some((_active, turn)) = slot.claim(peer).await else {
@@ -553,10 +566,15 @@ impl RemoteHost {
             }
             std::future::pending::<()>().await
         };
-        tokio::select! {
-            copied = tokio::io::copy(&mut frames, send) => {
-                copied.map_err(AcceptError::from_err)?;
+        let transmit = async {
+            if datagrams {
+                crate::audio::relay(&mut frames, send, connection).await
+            } else {
+                tokio::io::copy(&mut frames, send).await.map(|_| ())
             }
+        };
+        tokio::select! {
+            result = transmit => result.map_err(AcceptError::from_err)?,
             () = relay => {}
             // Dropping the socket tells the app to stop capturing.
             () = turn.stop.notified() => {}
@@ -570,6 +588,7 @@ impl RemoteHost {
         _app: Option<AppDesktop>,
         _peer: EndpointId,
         send: &mut SendStream,
+        _connection: &Connection,
         _feedback: Option<(Vec<u8>, RecvStream)>,
     ) -> Result<(), AcceptError> {
         send_video_error(send, "desktop_unavailable").await
@@ -800,7 +819,7 @@ fn execute(command: RemoteCommand) -> RemoteReply {
         | RemoteCommand::ClipboardTarget { .. }
         | RemoteCommand::ClipboardPublish { .. }
         | RemoteCommand::Pointer { .. }
-        | RemoteCommand::Audio
+        | RemoteCommand::Audio { .. }
         | RemoteCommand::Video { .. } => {
             return RemoteReply::error("desktop_unavailable");
         }
@@ -1265,6 +1284,7 @@ mod tests {
             hevc: false,
             chroma444: false,
             feedback: true,
+            cursor: None,
         };
         // Synthetic media records; their payloads are only used to check byte preservation.
         use koko_proto::{FEEDBACK_ACK, VIDEO_SEQUENCED_FRAME};
@@ -1302,7 +1322,13 @@ mod tests {
             frames.read_exact(&mut received_frame).await?;
             assert_eq!(received_frame, FRAME);
 
-            let mut sound = client.open_command(&RemoteCommand::Audio).await?;
+            let mut sound = client
+                .open_command(&RemoteCommand::Audio {
+                    timestamps: false,
+                    feedback: false,
+                    datagrams: false,
+                })
+                .await?;
             let mut audio_capture = connect_media_app(&mut requests, &mut sound).await?;
             let (_, mut replacement) = client.open_stream(&video).await?;
             let mut new_capture = connect_media_app(&mut requests, &mut replacement).await?;

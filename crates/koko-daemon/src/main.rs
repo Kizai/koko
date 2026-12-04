@@ -1,4 +1,6 @@
 mod arbiter;
+#[cfg(any(unix, windows))]
+mod audio;
 mod audit;
 mod desktop;
 #[cfg(any(unix, windows))]

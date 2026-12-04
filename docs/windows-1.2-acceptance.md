@@ -4,6 +4,8 @@
 
 实机配置待提供。以下命令、观察和验收项均为待验证。开始前确认 Windows 检出的提交已包含 1.1 和 1.2。Windows 端用 x64 实机本地登录，Mac 与 Windows 接入同一个允许设备互访的可信局域网。以下 PowerShell 命令逐块执行，看到预期结果再继续。
 
+已有便携包时，按 [Windows 图形版](./windows-portable.md) 启动，直接从第 6 节验证画面与键鼠。图形版通过窗口审批，终端中的编号仅用于直接运行辅助程序的验收分支。需要验证自定义启动参数与辅助进程路径时，再从源码构建。
+
 ## 1. Windows 实机确认系统与显示器
 
 打开普通 PowerShell，运行下面的命令查看系统版本、CPU 架构、显卡与驱动。
@@ -111,7 +113,7 @@ $kokoKeyPath = Join-Path $kokoData 'host.key'
 .\target\debug\koko-host.exe $kokoKeyPath '0.0.0.0:27688' 'KoKo Windows'
 ```
 
-预期先看到三个必填位置参数和可选的 `--no-cross-system-shortcuts`，再看到 `Starting KoKo host` 及 PID、`Listening on` 及端口 27688，以及设备 ID 和临时连接码。记下本轮 host PID 供清理检查。收到配对申请时核对当前申请者，直接输入 Windows 终端给出的 `approve` 或 `decline` 命令和当前编号，按回车。
+预期帮助会列出无参数启动、自定义的三个位置参数以及 `--no-cross-system-shortcuts`。自定义启动后，应看到 `Starting KoKo host` 及 PID、`Listening on` 及端口 27688，以及设备 ID 和临时连接码。记下本轮 host PID 供清理检查。收到配对申请时核对当前申请者，直接输入 Windows 终端给出的 `approve` 或 `decline` 命令和当前编号，按回车。
 
 默认启用跨系统键位映射，Mac ⌘/Control 分别对应 Windows Ctrl/Win，Option 对应 Alt。关闭映射时 Mac ⌘/Control 分别对应 Windows Win/Ctrl。Windows 来源一直按物理键义还原，未指定或未知来源也按物理键义转换。Mac 的 Caps Lock 位置发送 Windows Caps Lock。Fn、音量键、JIS 英数及假名等无对应项的键会跳过。普通按键的字符取决于 Windows 当前键盘布局。
 

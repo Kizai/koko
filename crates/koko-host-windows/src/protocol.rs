@@ -120,7 +120,7 @@ fn desktop(body: &str) -> io::Result<DesktopRequest> {
     } = json(data)?;
     use RemoteCommand::*;
     let media = match &command {
-        Video { .. } | Audio => true,
+        Video { .. } | Audio { .. } => true,
         ClipboardRead { .. }
         | ClipboardTarget { .. }
         | ClipboardPublish { .. }

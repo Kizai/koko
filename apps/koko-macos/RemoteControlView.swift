@@ -26,6 +26,7 @@ struct RemoteControlView: View {
                     display: connection.isViewOnly ? nil : connection.frameDisplayID,
                     acceptsKeyboard: forwardPhysicalKeyboard,
                     capturesSystemShortcuts: forwardPhysicalKeyboard && forwardSystemShortcuts,
+                    hidesLocalCursor: includesRemoteCursor,
                     clipboard: { key in Task { await connection.clipboardShortcut(key) } },
                     pointer: connection.queuePointer,
                     resize: connection.setViewportEdge
@@ -99,6 +100,14 @@ struct RemoteControlView: View {
             .padding(20)
             .frame(width: 460)
         }
+    }
+
+    private var includesRemoteCursor: Bool {
+        guard connection.remoteVideoSize != nil else { return false }
+        if let included = connection.videoInfo?.cursorIncluded { return included }
+        // Earlier Windows hosts always included the cursor in these streams.
+        return connection.videoInfo?.capture == "Windows.Graphics.Capture"
+            || connection.videoInfo?.capture == "DXGI Desktop Duplication"
     }
 
     private func screenStatus(_ text: String, icon: String) -> some View {
@@ -452,6 +461,7 @@ private struct RemoteCanvas: NSViewRepresentable {
     let display: UInt32?
     let acceptsKeyboard: Bool
     let capturesSystemShortcuts: Bool
+    let hidesLocalCursor: Bool
     let clipboard: (String) -> Void
     let pointer: (RemotePointerEvent, UInt32) -> Void
     let resize: (Int) -> Void
@@ -471,6 +481,7 @@ private struct RemoteCanvas: NSViewRepresentable {
         view.displayID = display
         view.acceptsKeyboard = acceptsKeyboard
         view.capturesSystemShortcuts = capturesSystemShortcuts
+        view.hidesLocalCursor = hidesLocalCursor
         view.videoSize = videoSize
         view.image = image
         view.needsDisplay = true
@@ -479,7 +490,9 @@ private struct RemoteCanvas: NSViewRepresentable {
 
 @MainActor
 private final class CanvasView: NSView {
-    var image: NSImage?
+    var image: NSImage? {
+        didSet { if image?.size != oldValue?.size { window?.invalidateCursorRects(for: self) } }
+    }
     var videoSurface: VideoSurface?
     var acceptsKeyboard = true {
         didSet { if acceptsKeyboard != oldValue { updateShortcutCapture() } }
@@ -488,11 +501,19 @@ private final class CanvasView: NSView {
         didSet { if capturesSystemShortcuts != oldValue { updateShortcutCapture() } }
     }
     private let shortcutCapture = SystemShortcutCapture()
+    private static let transparentCursor = NSCursor(
+        image: NSImage(size: NSSize(width: 16, height: 16), flipped: false) { _ in true },
+        hotSpot: .zero
+    )
+    var hidesLocalCursor = false {
+        didSet { if hidesLocalCursor != oldValue { window?.invalidateCursorRects(for: self) } }
+    }
     var videoSize: CGSize? {
         didSet {
             if videoSize != oldValue {
                 videoSurface?.layer.isHidden = videoSize == nil
                 needsLayout = true
+                window?.invalidateCursorRects(for: self)
             }
         }
     }
@@ -502,6 +523,7 @@ private final class CanvasView: NSView {
                 pressed.removeAll()
                 pressedKeys.removeAll()
                 updateShortcutCapture()
+                window?.invalidateCursorRects(for: self)
             }
         }
     }
@@ -531,8 +553,16 @@ private final class CanvasView: NSView {
         }
     }
 
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        guard hidesLocalCursor, displayID != nil, window?.isKeyWindow == true else { return }
+        let content = imageRect.intersection(visibleRect)
+        if !content.isEmpty { addCursorRect(content, cursor: Self.transparentCursor) }
+    }
+
     override func layout() {
         super.layout()
+        window?.invalidateCursorRects(for: self)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         videoSurface?.layer.frame = bounds
@@ -592,10 +622,12 @@ private final class CanvasView: NSView {
     }
 
     @objc private func windowBecameKey() {
+        window?.invalidateCursorRects(for: self)
         updateShortcutCapture()
     }
 
     @objc private func windowResigned() {
+        window?.invalidateCursorRects(for: self)
         // Clicking any other window, panel or app gives this Mac its keyboard back.
         shortcutCapture.stop()
         guard !pressed.isEmpty || !pressedKeys.isEmpty, let displayID else { return }

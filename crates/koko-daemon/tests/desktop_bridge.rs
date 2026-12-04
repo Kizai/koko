@@ -28,6 +28,7 @@ impl DesktopBackend for SyntheticDesktop {
                 self.displays += 1;
                 RemoteReply::Displays {
                     host_name: "Synthetic host".into(),
+                    max_video_edge: None,
                     displays: vec![RemoteDisplay {
                         id: 7,
                         name: "Synthetic display".into(),

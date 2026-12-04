@@ -8,7 +8,7 @@ use windows::{
         Graphics::Gdi::*,
         UI::WindowsAndMessaging::MONITORINFOF_PRIMARY,
     },
-    core::{BOOL, Result},
+    core::{BOOL, PCWSTR, Result},
 };
 
 pub(super) struct Monitor {
@@ -16,6 +16,24 @@ pub(super) struct Monitor {
     pub bounds: RECT,
     pub primary: bool,
     pub display: RemoteDisplay,
+    device_name: [u16; 32],
+}
+
+impl Monitor {
+    pub(super) fn refresh_hz(&self) -> Option<u32> {
+        let mut mode = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let current = unsafe {
+            EnumDisplaySettingsW(
+                PCWSTR(self.device_name.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut mode,
+            )
+        };
+        (current.as_bool() && mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency)
+    }
 }
 
 pub(super) fn monitors() -> Result<Vec<Monitor>> {
@@ -49,6 +67,7 @@ pub(super) fn monitors() -> Result<Vec<Monitor>> {
             handle,
             bounds,
             primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+            device_name: info.szDevice,
             display: RemoteDisplay {
                 id,
                 name: if name.is_empty() {

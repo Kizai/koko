@@ -48,7 +48,7 @@ Windows 端按文档中的协议格式实现。实机样例与采集方法见 [�
 | B. C# / .NET 8 + WinUI 3 原生外壳 | 结构完全对标 Swift 应用：原生外壳通过子进程行协议驱动 `koko-daemon` / `koko-agent`，平台 API 用 CsWinRT 和 Vortice（D3D11、Media Foundation）。 | Windows 界面体验最好，D3D 渲染和 Media Foundation 的资料丰富。代价是仓库变成三种语言、三套工具链，平台层无法复用到 Linux，Codex 需要同时维护 Swift、C# 和 Rust 三份对等逻辑。 | 首要目标是 Windows 控制端的原生体验 |
 | C. 只做 Windows 被控端（无界面框架） | 只完成下文的阶段 0 和阶段 1：一个 Rust 写的 Windows 被控端程序（控制台或托盘），由 Mac 或 MCP Agent 控制 Windows。 | 最快拿到可用结果，大约是 A 的三分之一工作量。Windows 电脑不能反过来控制别人，审批界面也很简陋。 | 近期目标只是「Agent / Mac 操作 Windows 电脑」 |
 
-**采用 A，按阶段推进，阶段 1 结束时即得到方案 C 的成果。** 方案 C 的产出就是方案 A 的前两个阶段，所以选 A 不浪费任何工作。
+原方案采用 A，先完成 Rust 平台层与独立被控端。图形版阶段选择与 B 相同的原生窗口路线，使用 Windows 自带的 WPF 承载界面，继续沿用 Rust 平台层与进程协议。
 
 下列证据出现时，方案需要调整：
 
@@ -202,7 +202,27 @@ Windows 控制端按 Set 1 make 和 E0 区分主回车与小键盘回车、独�
 
 进程需要声明 Per-Monitor DPI Aware V2，所有坐标按物理像素和显示器矩形换算。
 
-交付顺序为 1.1 → 1.2 → 1.3 → 1.4 → 1.6 → 1.7 → 1.5。1.3 复用 0B.5，1.5 复用 0B.6。两项封装仍需按 0.6 的实机样例核对。1.1 与 1.2 的代码及自动测试已交付，编译、Clippy 和单元测试见两项对应的 CI。两项实机结果均为待验证，安装、启动及逐项验收见[显示器、截图、键鼠与生命周期实机验收](./windows-1.2-acceptance.md)。1.3 尚未开始，等待 1.1 和 1.2 实机结果。0B.5 与 0B.6 仍等待 macOS 实机样例。
+1.1 与 1.2 的执行器由 [Windows x64 图形版](./windows-portable.md) 启动。截图线程在多次截图之间保持 WinRT 初始化，避免释放最后一个 apartment 后继续调用绑定缓存的激活工厂。实机仍按下面的验收清单验证画面与键鼠。
+
+交付顺序为 1.1 → 1.2 → 1.3 → 1.4 → 1.6 → 1.7 → 1.5。1.1 与 1.2 的代码及自动测试已交付，安装、启动及逐项验收见[显示器、截图、键鼠与生命周期实机验收](./windows-1.2-acceptance.md)。0B.5 与 0B.6 仍需 macOS 实机样例核对。
+
+1.3 已接入 Windows 持续采集、D3D11 缩放及 NV12 转换、Media Foundation H.264 / H.265 和现有 QUIC 视频通道。Windows 使用控制端声明的 HEVC 解码能力选择 H.265 硬编，兼容路径采用 H.264。帧率按 Windows 采集时间戳调度，硬件链路支持验证 1080p120 与 1080p165。
+
+性能测试应从当前交互桌面启动，并确认动画窗口出现在采集画面里。Windows 自动化可能在独立桌面启动测试窗口，此时窗口自身的重绘次数与实际被采集的画面无关。通过视频格式记录核对分辨率，按完整秒窗口统计接收帧率及收帧间隔。Mac 与 Windows 双机性能、显示模式切换和锁屏恢复按下表继续验收。
+
+Windows 11 24H2、RTX 3060 上，使用便携 ZIP 中的可执行文件在本机网卡地址进行 QUIC 直连回环。60 秒运动画面实收 1920×1080 H.264 硬编视频，平均 60.0 fps，完整秒窗口收到 60–61 帧，帧序号连续，平均 25.53 Mbps，收帧间隔 P95 为 18.8 ms。该数据覆盖 Windows 采集、编码和传输，双机验收另测局域网传输与 Mac 解码显示。
+
+在同一台机器、同一 165 Hz 运动图案及 1920×1080 H.265 硬编配置下，各采集路径分别跑 18 秒。120 帧档 WGC / DXGI 分别收到 120.0 / 119.9 fps，最长帧间隔 16.1 / 18.7 ms。165 帧档分别收到 165.0 / 154.9 fps，帧间隔 P95 为 8.2 / 12.0 ms，因此高刷继续默认 WGC。可在启动测试进程前设置 `KOKO_WINDOWS_VIDEO_CAPTURE=dxgi` 复测横屏桌面复制路径。
+
+最终便携 ZIP 的默认 WGC 路径通过两档各 60 秒的持续运动测试，均为 1920×1080 H.265 硬编，帧序号连续。120 帧档平均 120.0 fps，完整秒窗口 119–121 帧，实收 36.48 Mbps，帧间隔 P95 为 13.0 ms。165 帧档平均 165.0 fps，完整秒窗口 164–166 帧，实收 50.14 Mbps，帧间隔 P95 为 8.2 ms。禁用 HEVC 协商的兼容性测试收到 1920×1080 H.264 硬编视频，10 秒平均 60.1 fps。以上使用本机网卡地址做 QUIC 直连回环。
+
+Windows 视频长边已扩展到 2560 像素。`100 FPS` 由新版 Mac 控制端和共享协议支持，Windows 同时接受 144 和 240 帧请求。实际档位受当前显示模式和硬编码器约束。测试机器的 Windows 驱动在 1920×1080 和 2560×1440 下均只列出最高 165 Hz 档位，当前桌面为 2560×1440、165 Hz。
+
+在同一 RTX 3060 上，用预先生成的 D3D11 NV12 运动纹理单测硬编码器。1080p H.265、约 73 Mbps 的编码设置以 240 帧每秒输入时连续 16 秒输出 240 帧每秒，合计 3840 帧。相同配置取消输入节奏限制后，中间 14 个完整秒平均输出 379.1 帧每秒。复测命令为 `cargo test --release -p koko-capture --locked hevc_1080p240_hardware_throughput -- --ignored --nocapture`。
+
+同一机器的交互桌面持续运动，WGC → H.265 硬编码 → 本机网卡 QUIC 直连回环，画质选择「清晰」。1080p 的 100 / 144 / 240 帧请求各跑 20 秒，依次实收 100.0 / 144.0 / 165.0 fps。原尺寸 2560×1440 的 60 / 120 / 144 帧档各跑 20 秒，依次实收 60.0 / 120.0 / 143.1 fps。2K165 跑 25 秒，实收 164.5 fps、49.05 Mbps。分辨率来自接收端解析的 H.265 参数集，各档帧序连续。240 Hz 桌面的端到端采集和 Mac 实机仍需验证。
+
+从 `KoKo-Windows-x64-2K-HEVC.zip` 解压复测 2K165，持续运动 35 秒，实际接收 164.4 fps、49.15 Mbps，完整秒窗口收到 163–166 帧，帧间隔 P95 为 7.1 ms，帧序连续。
 
 1.2 的控制台开启跨系统键位映射，可追加 `--no-cross-system-shortcuts` 关闭。人类键鼠请求与采集任务分别处理。仅在确认前台进程完整性高于主机时提前返回 `input_failed`。前台窗口为空时允许点击恢复焦点；无法完成完整性比较时由 Windows UIPI 及 SendInput 结果判定，实际注入失败仍返回 `input_failed`。释放事件不受此前台预检限制。Agent 与已审批 Agent 的注入留到阶段 3 实时策略接入。 [Microsoft SendInput](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput) · [键盘输入记录](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-keybdinput) · [鼠标输入记录](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-mouseinput)
 
@@ -218,18 +238,22 @@ Windows 控制端按 Set 1 make 和 E0 区分主回车与小键盘回车、独�
 
 阶段 1 的总验收：按 [macOS 双机测试](./macos.md) 的人工远控清单，用 Mac 控制 Windows 全部通过；`koko-agent mcp` 能对 Windows 被控端执行 `koko_screenshot`（UI 树和高危审批在阶段 3 完成，此前 Agent 的输入按现有规则会被拒绝，因为没有策略检查）。
 
-### 阶段 2：Windows 应用与控制端（Tauri v2）
+Windows 图形版已接入 1.4 的剪贴板文件流。Win32 键鼠执行器触发复制和粘贴，WPF 在桌面线程读取或写入 `CF_HDROP`，文件数据仍由 `koko-agent` 和 daemon 流式传输。Windows 回环验证了 Ctrl+C、Ctrl+V、中文文件名、空目录和文件内容。Mac 到 Windows 的双机界面实测仍待完成。
 
-新建 `apps/koko-windows/`，用 Tauri v2。Rust 后端以库的形式链接 `koko-host-windows`，前端负责界面。
+### 阶段 2：Windows 应用与控制端
+
+当前 `apps/koko-windows/` 使用原生 WPF 窗口，兼顾 Windows 10 和 11，无需额外部署 WebView2 或 Windows App SDK。界面通过私有标准输入输出管道驱动现有 `koko-host` 和 `koko-agent`，QUIC、截屏和输入仍由 Rust 执行。现有 macOS 界面作为设备、共享、配对、设置和远控窗口的交互基准。
+
+图形版已接入托盘、本机共享、临时验证码、直连邀请、配对审批、清除信任、设备列表、伙伴连接和观看模式。控制端通过独立的 QUIC 视频订阅接收 H.264 或 HEVC，用 Media Foundation 解码。切换屏幕、尺寸、画质或目标帧率会重新订阅，输入和显示器枚举继续使用各自的命令通道。切屏时会保留上一帧，并通过现有命令通道获取新屏预览。Windows 控制端独立订阅远端系统音频，以 FDK AAC 解码并通过 WASAPI 播放。两端支持采集时钟时，用视频呈现时刻调整音频队列。可在 x64 VS 开发环境中运行 `python tests/windows/audio_session.py target/koko-windows`，使用生成的音视频样本验证成品包的切屏、帧率、静音和恢复。在命令末尾加 `--weak` 可用单路径测试主机对加密的 UDP 数据包限速、引入抖动和丢包，核对实际播放中断和估算声画偏差。Mac 与 Windows 双机仍需实测。
 
 | 任务 | 内容 | 通过条件 |
 | --- | --- | --- |
 | 2.1 外壳 | 主窗口（本机共享开关、连接码、直连邀请、设备列表、配对审批弹窗）、设置（常规、安全、清除信任、跨系统键位映射）、托盘图标、关闭窗口后后台运行、单实例、开机自启（`HKCU\...\Run`）、保持唤醒（`SetThreadExecutionState`）。界面文案沿用 macOS 版 | 被控端的全部操作都能在界面上完成，不再依赖控制台 |
 | 2.2 控制端连接 | 按 macOS 的方式为各用途启动 `koko-agent` 子进程（`discover`、`pair`、`remote-stream`、`remote-video`、`clipboard-pull` / `clipboard-push`、`outbox-pull`、`remote`），逻辑对应 `LocalConnection.swift` 的控制端部分。先保持子进程模型以对齐行为，合并成单进程留作后续优化 | 局域网发现、连接码、直连邀请三种方式都能连上 Mac |
-| 2.3 视频显示 | `remote-video` 的输出经 Tauri 二进制通道送到前端，用 WebCodecs `VideoDecoder`（硬件加速）解码 AVCC，绘制到 canvas；音频用 `AudioDecoder` 和 WebAudio，原型需验证当前独立音频流的播放时序。根据 `path` 记录的 RTT 自适应分辨率和画质，规则与 macOS 一致。**先做一个原型测量延迟**，触发 2 节的切换条件时改为原生 D3D11 渲染 | Windows 控制 Mac 达到 1080p60，延迟与 Mac 互控相近 |
+| 2.3 视频显示 | Windows 控制端优先验证使用 Media Foundation 和 D3D11 接收 `remote-video`，沿用现有帧反馈和独立音频流。验证硬解、渲染与同步后接入窗口 | Windows 控制 Mac 达到 1080p60，延迟与 Mac 互控相近 |
 | 2.4 控制端输入 | 远控窗口获得焦点时安装低级键盘钩子，截获 Win 键、Alt+Tab 等系统组合键。Windows 虚拟键码映射为 Mac 键码，`source_os=windows`。鼠标坐标归一化到 0–9999。移植 Swift 的键鼠事件队列合并逻辑。远控时关闭本机 IME，让按键原样发给被控端，由被控端的输入法处理 | Windows 控制 Mac：快捷键映射、中文输入、拖拽都正确 |
 | 2.5 剪贴板与发送 | 控制端的 ⌘C / ⌘V 流程改用 Ctrl+C / Ctrl+V；被控时拖拽文件弹出发送浮窗 | 与 macOS 功能对齐 |
-| 2.6 安装与更新 | 用 Tauri bundler 打包 NSIS 安装包（按机器安装，以便添加防火墙规则），安装时为 `koko-daemon.exe` 和 `koko-agent.exe` 添加入站防火墙规则；用 Tauri updater 从 GitHub Releases 检查更新，更新包签名。`scripts/` 下新增 `build-windows.ps1` | 全新的 Windows 机器上安装后无需手动放行防火墙；能从旧版本应用内升级 |
+| 2.6 安装与更新 | `scripts/build-windows.ps1` 已可生成图形版便携 ZIP。后续提供签名安装包、专用网络防火墙规则和应用内更新 | 全新的 Windows 机器上安装后无需手动放行防火墙；能从旧版本应用内升级 |
 
 阶段 2 的总验收：Windows↔Mac 双向控制、Windows↔Windows 互控都通过人工远控清单。
 
@@ -275,7 +299,7 @@ Windows 控制端按 Set 1 make 和 E0 区分主回车与小键盘回车、独�
 | --- | --- |
 | 0 工作区跨平台化 | 本轮代码与文档交付已完成，仅 0.6 的 Mac 实机样例及相应测试待补。Windows 实机验收纳入阶段 1。 |
 | 0B 可脱离实机的平台逻辑 | 0.6 采集脚本 #10 已合入。0B.1 已合入，0B.2 已交付。0B.3 已交付可移植键位映射。0B.4 已交付双向滚动量换算，方向待阶段 1 实机复核。0B.7 已交付可移植 UI 树映射，UI Automation 接入留到阶段 3。0B.8 已交付可移植高危规则判定，实机审批留到阶段 3。0B.5、0B.6 等待 Mac 实机样例 |
-| 1 Windows 被控端 | 1.1 与 1.2 的显示器、截图及键鼠代码已交付，实机待验证。见[联合验收清单](./windows-1.2-acceptance.md)。1.3 等待实机结果。 |
+| 1 Windows 被控端 | 1.1 与 1.2 的显示器、截图及键鼠代码已交付，见[联合验收清单](./windows-1.2-acceptance.md)。1.3 已接入 H.264 和 H.265 推流，双机性能与恢复场景仍待验证。 |
 | 2 Windows 应用与控制端 | 未开始 |
 | 3 Agent 能力对齐 | 未开始 |
 

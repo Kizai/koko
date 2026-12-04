@@ -4,6 +4,7 @@ import CoreAudio
 import CoreMedia
 import Foundation
 import Network
+import os
 @preconcurrency import ScreenCaptureKit
 
 enum HostAudioVolume {
@@ -92,9 +93,10 @@ final class LowDelayAACEncoder {
     private var leftFIFO: [Float] = []
     private var rightFIFO: [Float] = []
     private var sequence: UInt32 = 0
+    private var pendingConverterFrames = 0
     private(set) var formatHeader: Data?
 
-    init() throws {
+    init(targetBitrate: Int = 192_000) throws {
         guard let pcm = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2) else {
             throw VideoError.codec
         }
@@ -113,9 +115,6 @@ final class LowDelayAACEncoder {
         )
         if let eld = AVAudioFormat(streamDescription: &eldDesc),
            let conv = AVAudioConverter(from: pcm, to: eld) {
-            // The highest rate up to 192 kbps the encoder offers; 128 kbps dulled music.
-            let rates = conv.applicableEncodeBitRates?.map(\.intValue) ?? []
-            conv.bitRate = rates.filter { $0 <= 192_000 }.max() ?? 128_000
             self.aacFormat = eld
             self.converter = conv
             self.framesPerPacket = 480
@@ -125,20 +124,26 @@ final class LowDelayAACEncoder {
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
                 AVSampleRateKey: 48_000,
                 AVNumberOfChannelsKey: 2,
-                AVEncoderBitRateKey: 128_000,
+                AVEncoderBitRateKey: min(targetBitrate, 128_000),
             ]
             guard let lc = AVAudioFormat(settings: lcSettings),
                   let conv = AVAudioConverter(from: pcm, to: lc) else {
                 throw VideoError.codec
             }
-            conv.bitRate = 128_000
             self.aacFormat = lc
             self.converter = conv
             self.framesPerPacket = 1024
             self.formatID = kAudioFormatMPEG4AAC
         }
+        setBitrate(targetBitrate)
         leftFIFO.reserveCapacity(4096)
         rightFIFO.reserveCapacity(4096)
+    }
+
+    func setBitrate(_ requested: Int) {
+        let ceiling = formatID == kAudioFormatMPEG4AAC_ELD ? requested : min(requested, 128_000)
+        let rates = converter.applicableEncodeBitRates?.map(\.intValue).filter { $0 > 0 } ?? []
+        converter.bitRate = rates.filter { $0 <= ceiling }.max() ?? rates.min() ?? ceiling
     }
 
     func encode(_ sample: CMSampleBuffer) -> [Data] {
@@ -178,6 +183,7 @@ final class LowDelayAACEncoder {
                 outStatus.pointee = .noDataNow
                 return nil
             }
+            if provided { pendingConverterFrames += framesPerPacket }
             guard error == nil, status != .error, compressed.packetCount > 0 else { continue }
             if formatHeader == nil, let cookie = converter.magicCookie ?? aacFormat.magicCookie, !cookie.isEmpty {
                 formatHeader = Self.packHeader(
@@ -191,15 +197,22 @@ final class LowDelayAACEncoder {
                     let desc = descs[index]
                     let raw = Data(bytes: base.advanced(by: Int(desc.mStartOffset)), count: Int(desc.mDataByteSize))
                     output.append(Self.packFrame(sequence: sequence, payload: raw))
+                    pendingConverterFrames -= framesPerPacket
                     sequence &+= 1
                 }
             } else if compressed.byteLength > 0 {
                 let raw = Data(bytes: base, count: Int(compressed.byteLength))
                 output.append(Self.packFrame(sequence: sequence, payload: raw))
+                pendingConverterFrames -= framesPerPacket
                 sequence &+= 1
             }
         }
         return output
+    }
+
+    func nextPacketTime(at sampleTime: CMTime) -> CMTime {
+        let pending = leftFIFO.count + pendingConverterFrames + Int(converter.primeInfo.leadingFrames)
+        return CMTimeSubtract(sampleTime, CMTime(value: Int64(pending), timescale: 48_000))
     }
 
     static func packHeader(
@@ -482,14 +495,78 @@ private final class AudioOnlyOutput: NSObject, SCStreamOutput, SCStreamDelegate,
     }
 }
 
+/// Cumulative ACKs measure the age of compressed sound still in flight. Drop at the
+/// capture end before a reliable stream can build seconds of obsolete audio.
+struct AudioFlow {
+    private var pending: [(sequence: UInt32, time: Double)] = []
+    private var bestRTT: Double?
+    private var windowMinimum = Double.infinity
+    private var measuredSince: Double?
+    private var lastPressure = -Double.infinity
+    private var lastChange = -Double.infinity
+    private var started: Double?
+    private static let rates = [48_000, 64_000, 96_000, 128_000, 192_000]
+    private var level = 2
+    var bitrate: Int { Self.rates[level] }
+
+    mutating func acknowledge(_ sequence: UInt32, now: Double) {
+        guard let index = pending.firstIndex(where: { $0.sequence == sequence }) else { return }
+        let delay = max(0, now - pending[index].time)
+        pending.removeFirst(index + 1)
+        if measuredSince == nil { measuredSince = now }
+        windowMinimum = min(windowMinimum, delay)
+        if now - (measuredSince ?? now) >= 8 {
+            bestRTT = windowMinimum
+            windowMinimum = .infinity
+            measuredSince = now
+        }
+        bestRTT = min(bestRTT ?? delay, delay)
+        if delay > (bestRTT ?? delay) + 0.045 { congested(now) }
+    }
+
+    private mutating func congested(_ now: Double) {
+        lastPressure = now
+        if now - lastChange >= 0.5 {
+            level = max(0, level - 1)
+            lastChange = now
+        }
+    }
+
+    mutating func admit(_ sequence: UInt32, duration: Double, now: Double) -> Bool {
+        if started == nil { started = now }
+        let window = min(0.8, (bestRTT ?? 0.15) + 0.10)
+        if pending.count >= Int(ceil(window / duration)) {
+            congested(now)
+            // Datagram loss can include the whole outstanding window. Probe with
+            // fresh audio so a returning link can acknowledge us again.
+            guard let last = pending.last, now - last.time >= 0.12 else { return false }
+            pending.removeFirst()
+        }
+        if let bestRTT, now - max(lastPressure, lastChange, started ?? now) >= 6 {
+            let maxLevel = bestRTT < 0.025 ? Self.rates.count - 1 : Self.rates.count - 2
+            level = min(maxLevel, level + 1)
+            lastChange = now
+        }
+        pending.append((sequence, now))
+        return true
+    }
+}
+
 /// Captures system audio and writes `AAC-ELD` records to its own dedicated Unix socket -> QUIC stream.
-func streamDesktopAudio(socket: String) async {
+func streamDesktopAudio(socket: String, timestamps: Bool, feedback: Bool) async {
     let connection = NWConnection(to: .unix(path: socket), using: .tcp)
     let queue = DispatchQueue(label: "KoKo.audio.capture")
-    let (samples, continuation) = AsyncStream<CMSampleBuffer>.makeStream(bufferingPolicy: .bufferingNewest(32))
+    let (samples, continuation) = AsyncStream<CMSampleBuffer>.makeStream(bufferingPolicy: .bufferingNewest(4))
     connection.start(queue: queue)
-    connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in
-        continuation.finish()
+    let flow = OSAllocatedUnfairLock(initialState: AudioFlow())
+    if feedback {
+        readMediaFeedback(from: connection, received: { records, now in
+            flow.withLock { state in
+                for (kind, sequence) in records where kind == .ack { state.acknowledge(sequence, now: now) }
+            }
+        }, ended: { continuation.finish() })
+    } else {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in continuation.finish() }
     }
     defer { connection.cancel() }
 
@@ -514,15 +591,40 @@ func streamDesktopAudio(socket: String) async {
         try stream.addStreamOutput(delegate, type: .audio, sampleHandlerQueue: queue)
         try await stream.startCapture()
         do {
-            let encoder = try LowDelayAACEncoder()
+            var target = feedback ? flow.withLock { $0.bitrate } : 192_000
+            let encoder = try LowDelayAACEncoder(targetBitrate: target)
+            if feedback {
+                sendMediaRecord(.streamInfo, bytes: try JSONEncoder().encode(VideoStreamInfo(audioFeedback: true)), over: connection)
+            }
             var sentHeader = false
+            var nextClock = CMTime.negativeInfinity
             for await sample in samples {
+                if feedback {
+                    let rate = flow.withLock { $0.bitrate }
+                    if rate != target { encoder.setBitrate(rate); target = rate }
+                }
+                var pts = encoder.nextPacketTime(at: sample.presentationTimeStamp)
                 let packets = encoder.encode(sample)
                 if !sentHeader, let header = encoder.formatHeader {
                     sendMediaRecord(.audioFormat, bytes: header, over: connection)
                     sentHeader = true
                 }
+                guard sentHeader else { continue }
                 for packet in packets {
+                    let step = CMTime(value: Int64(encoder.framesPerPacket), timescale: 48_000)
+                    defer { pts = CMTimeAdd(pts, step) }
+                    if feedback {
+                        let sequence = packet.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self)) }
+                        if !flow.withLock({ $0.admit(sequence, duration: step.seconds, now: ProcessInfo.processInfo.systemUptime) }) {
+                            nextClock = .negativeInfinity
+                            continue
+                        }
+                    }
+                    if timestamps, pts.isNumeric, pts >= nextClock {
+                        let us = CMTimeConvertScale(pts, timescale: 1_000_000, method: .default).value
+                        sendMediaRecord(.streamInfo, bytes: try JSONEncoder().encode(VideoStreamInfo(audioPTSUs: us)), over: connection)
+                        nextClock = CMTimeAdd(pts, CMTime(value: 1, timescale: 2))
+                    }
                     sendMediaRecord(.audioFrame, bytes: packet, over: connection)
                 }
             }

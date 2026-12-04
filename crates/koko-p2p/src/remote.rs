@@ -78,6 +78,14 @@ impl RemoteClient {
         Ok((send, recv))
     }
 
+    pub fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
+    pub fn paths(&self) -> iroh::endpoint::PathList<'_> {
+        self.connection.paths()
+    }
+
     pub fn selected_path(&self) -> Option<(u64, bool)> {
         let paths = self.connection.paths();
         let path = paths.iter().find(|path| path.is_selected())?;

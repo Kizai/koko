@@ -1,3 +1,4 @@
+mod audio;
 mod input;
 mod mcp;
 mod registry;
@@ -143,7 +144,26 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let target = EndpointAddr::new(host.parse()?).with_ip_addr(address.parse()?);
             stream_commands(key, target).await?;
         }
-        [command, file, host, address, request] if command == "remote-video" => {
+        [command, file, host, address] if command == "remote-audio" => {
+            let key = load_identity(Path::new(file))?;
+            let target = EndpointAddr::new(host.parse()?).with_ip_addr(address.parse()?);
+            let (closed, input_closed) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+                let _ = closed.send(());
+            });
+            let client = RemoteClient::connect(key, target).await?;
+            // Independent of video decode, presentation, and display resubscriptions.
+            let result = tokio::select! {
+                _ = input_closed => Ok(()),
+                result = audio::receive(&client) => result,
+            };
+            client.close().await;
+            result?;
+        }
+        [command, file, host, address, request]
+            if command == "remote-video" || command == "remote-video-stats" =>
+        {
             let key = load_identity(Path::new(file))?;
             let target = EndpointAddr::new(host.parse()?).with_ip_addr(address.parse()?);
             let request = serde_json::from_str(request)?;
@@ -162,7 +182,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let client = RemoteClient::connect(key, target).await?;
             let result = tokio::select! {
                 _ = input_closed => Ok(()),
-                result = stream_video(&client, &request, acks, feedback_records) => result,
+                result = stream_video(&client, &request, acks, feedback_records, command == "remote-video-stats") => result,
             };
             client.close().await;
             result?;
@@ -225,7 +245,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         _ => {
             return Err(
-                "usage: koko-agent --version | identity <key-file> | check <key-file> <host-id> <host-ip:port> | pair <code-or-invite> | pair <key-file> <code-or-invite> [--prefer-lan] [--enhanced] | discover | mcp [--identity <key-file>] [--name <name>] | remote <key-file> <host-id> <host-ip:port> | clipboard-pull <key-file> <host-id> <host-ip:port> <transfer-id> <folder> | clipboard-push <key-file> <host-id> <host-ip:port> <transfer-id> | outbox-pull <key-file> <host-id> <host-ip:port> <offer-id> <folder> | remote-stream <key-file> <host-id> <host-ip:port> | remote-video <key-file> <host-id> <host-ip:port> <video-request-json>"
+                "usage: koko-agent --version | identity <key-file> | check <key-file> <host-id> <host-ip:port> | pair <code-or-invite> | pair <key-file> <code-or-invite> [--prefer-lan] [--enhanced] | discover | mcp [--identity <key-file>] [--name <name>] | remote <key-file> <host-id> <host-ip:port> | clipboard-pull <key-file> <host-id> <host-ip:port> <transfer-id> <folder> | clipboard-push <key-file> <host-id> <host-ip:port> <transfer-id> | outbox-pull <key-file> <host-id> <host-ip:port> <offer-id> <folder> | remote-stream <key-file> <host-id> <host-ip:port> | remote-audio <key-file> <host-id> <host-ip:port> | remote-video[-stats] <key-file> <host-id> <host-ip:port> <video-request-json>"
                     .into(),
             );
         }
@@ -419,6 +439,7 @@ async fn stream_video(
     request: &RemoteCommand,
     acks: tokio::sync::mpsc::Sender<Vec<u8>>,
     mut feedback: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    path_details: bool,
 ) -> Result<(), Box<dyn Error>> {
     let want_audio = matches!(request, RemoteCommand::Video { audio: true, .. });
     let wants_feedback = matches!(request, RemoteCommand::Video { feedback: true, .. });
@@ -437,7 +458,14 @@ async fn stream_video(
         client.open_command(request).await?
     };
     let audio_recv = if want_audio {
-        client.open_command(&RemoteCommand::Audio).await.ok()
+        client
+            .open_command(&RemoteCommand::Audio {
+                timestamps: false,
+                feedback: false,
+                datagrams: false,
+            })
+            .await
+            .ok()
     } else {
         None
     };
@@ -479,6 +507,29 @@ async fn stream_video(
             output.write_all(&[VIDEO_PATH])?;
             output.write_all(&rtt.to_be_bytes())?;
             output.write_all(&[u8::from(direct)])?;
+            if path_details {
+                let paths = client.paths();
+                if let Some(path) = paths.iter().find(|p| p.is_selected()) {
+                    let stats = path.stats();
+                    let local = match path.local_addr() {
+                        iroh::endpoint::LocalTransportAddr::Ip(ip) => *ip,
+                        _ => None,
+                    };
+                    let peer = match path.remote_addr() {
+                        iroh::TransportAddr::Ip(addr) => Some(addr),
+                        _ => None,
+                    };
+                    // Local stdout extension only. The original remote-video record layout
+                    // is also consumed by already released controllers.
+                    let details = serde_json::to_vec(&serde_json::json!({
+                        "local": local, "peer": peer,
+                        "sent": stats.sent_packets, "lost": stats.lost_packets
+                    }))?;
+                    output.write_all(&((details.len() + 1) as u32).to_be_bytes())?;
+                    output.write_all(&[11])?;
+                    output.write_all(&details)?;
+                }
+            }
             last_stats = Some(Instant::now());
         }
         output.write_all(&frame)?;

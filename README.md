@@ -43,6 +43,8 @@
 
 首个内测版支持 **macOS 13 及以上**，提供适用于 Apple Silicon 和 Intel 的通用 DMG。可在同一局域网，或两台设备能直接互通的组网环境（Tailscale、ZeroTier、WireGuard、企业 VPN 等）中使用。
 
+Windows x64 图形版支持本机共享、配对审批、局域网设备查找和独立远程桌面窗口。构建便携包后，解压并双击 `KoKo.exe`。Mac 控制 Windows 时优先接收 H.265 硬件推流，兼容 H.264。Windows 作为控制端时以截图刷新画面。[Windows 使用说明](./docs/windows-portable.md)
+
 | 功能 | 当前可用 |
 | --- | --- |
 | 配对 | 9 位设备 ID + 验证码、局域网发现、组网直连邀请、信任设备重连 |
@@ -109,6 +111,8 @@
 配对成功后返回 `host_id` 和 `address`。脚本可以用这两个字段发起已授权的截图或输入请求。[CLI 与 MCP 使用](./docs/macos.md#agent-与-mcp)
 
 ## 从源码构建
+
+在 Windows 上安装 Rust stable MSVC 工具链、Visual Studio C++ Build Tools 和 Windows SDK 后，从仓库根目录在 PowerShell 中运行 `./scripts/build-windows.ps1`。便携包输出到 `target/koko-windows/KoKo-Windows-x64.zip`。
 
 在 Mac 上安装 [Rust 工具链](https://rust-lang.org/tools/install/) 和 Xcode Command Line Tools，再克隆仓库并构建。
 

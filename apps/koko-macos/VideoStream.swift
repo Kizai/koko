@@ -78,6 +78,11 @@ struct VideoStreamInfo: Codable {
     var encoder: String? = nil
     var capture: String? = nil
     var bitrate: Int? = nil
+    var cursorIncluded: Bool? = nil
+    // SCK host-clock timestamps for the next access unit on the corresponding stream.
+    var videoPTSUs: Int64? = nil
+    var audioPTSUs: Int64? = nil
+    var audioFeedback: Bool? = nil
 }
 
 /// Records a controller writes back on a video stream that has feedback.
@@ -107,7 +112,6 @@ struct VideoFlow {
     private var congestedChecks = 0
     private var congestedAt = -Double.infinity
     private var raisedAt = -Double.infinity
-    private var sentAt = -Double.infinity
     private var bitrateChanged = false
     private var keyFrameRequested = false
     private var keyFrameAt = -Double.infinity
@@ -119,7 +123,7 @@ struct VideoFlow {
     }
 
     /// The lowest bitrate congestion may push the stream to.
-    var minimumBitrate: Int { max(1_000_000, maxBitrate / 4) }
+    var minimumBitrate: Int { min(500_000, maxBitrate) }
 
     /// Frames allowed on their way: one round trip plus two frame intervals, plus one frame.
     var window: Int {
@@ -130,9 +134,6 @@ struct VideoFlow {
     /// Whether to capture another frame now. A controller that never acknowledges within two
     /// seconds is treated as one without feedback and is never held back.
     mutating func admits(now: Double) -> Bool {
-        // A still screen sends almost nothing, so nothing could show the link recovering; the
-        // first frame after a quiet second starts again at full quality.
-        if now - sentAt > 1, now - congestedAt > 1 { setBitrate(maxBitrate) }
         if !acknowledged, let startedAt, now - startedAt > 2 { return true }
         guard unacknowledged.count >= window else { return true }
         heldFrames += 1
@@ -142,7 +143,6 @@ struct VideoFlow {
     /// Records a frame about to be sent and returns its sequence number.
     mutating func send(now: Double) -> UInt32 {
         if startedAt == nil { startedAt = now }
-        sentAt = now
         let sequence = nextSequence
         nextSequence &+= 1
         unacknowledged.append((sequence, now))
@@ -165,10 +165,11 @@ struct VideoFlow {
         // One large frame or a busy moment is not congestion: it takes half a second of frames
         // arriving late, or several held back, before the bitrate goes down.
         let congested = heldFrames >= 3 || queueing > max(0.03, 3 * interval)
+        let severe = queueing > 0.10 || heldFrames > window
         heldFrames = 0
         congestedChecks = congested ? congestedChecks + 1 : 0
         if congestedChecks >= 2 {
-            setBitrate(max(minimumBitrate, Int(Double(bitrate) * 0.85)))
+            setBitrate(max(minimumBitrate, Int(Double(bitrate) * (severe ? 0.65 : 0.85))))
             congestedAt = now
             congestedChecks = 0
         } else if !congested, now - congestedAt >= 1, now - raisedAt >= 0.5, bitrate < maxBitrate {
@@ -428,7 +429,16 @@ func streamDesktopVideo(_ settings: VideoSettings, socket: String) async {
     let held = OSAllocatedUnfairLock<VideoSample?>(initialState: nil)
     connection.start(queue: queue)
     // The daemon relays the controller's feedback on the socket and closes it when the stream ends.
-    readVideoFeedback(from: connection, into: flow, acknowledged: {
+    readMediaFeedback(from: connection, received: { records, now in
+        flow.withLock { state in
+            for (kind, sequence) in records {
+                switch kind {
+                case .ack: state?.acknowledge(sequence, now: now)
+                case .keyFrame: state?.requestKeyFrame()
+                }
+            }
+        }
+        guard records.contains(where: { $0.0 == .ack }) else { return }
         if let frame = held.withLock({ frame in defer { frame = nil }; return frame }) { output.yield(frame) }
     }, ended: { output.finish() })
     defer { connection.cancel() }
@@ -466,6 +476,7 @@ func streamDesktopVideo(_ settings: VideoSettings, socket: String) async {
         do {
             var format: CMFormatDescription?
             var newest = CMTime.negativeInfinity
+            var nextClock = CMTime.negativeInfinity
             for try await frame in frames {
                 // A held frame handed back late must not replace a newer one already sent.
                 guard frame.buffer.presentationTimeStamp > newest else { continue }
@@ -513,6 +524,13 @@ func streamDesktopVideo(_ settings: VideoSettings, socket: String) async {
                     CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: size, destination: $0.baseAddress! + header)
                 }
                 guard status == noErr else { throw VideoError.codec }
+                let pts = encoded.presentationTimeStamp
+                if settings.feedback, pts.isNumeric, pts >= nextClock {
+                    let us = CMTimeConvertScale(pts, timescale: 1_000_000, method: .default).value
+                    sendVideoFast(.streamInfo, bytes: try JSONEncoder().encode(VideoStreamInfo(videoPTSUs: us)), to: connection)
+                    // Refresh the reference promptly after QUIC retransmits a late picture.
+                    nextClock = CMTimeAdd(pts, CMTime(value: 1, timescale: 10))
+                }
                 sendVideoFast(sequence == nil ? .frame : .sequencedFrame, bytes: bytes, to: connection)
             }
         } catch {
@@ -549,9 +567,9 @@ func takeVideoFeedback(from buffer: inout Data) -> [(VideoFeedback, UInt32)]? {
     return records
 }
 
-private func readVideoFeedback(
-    from connection: NWConnection, into flow: OSAllocatedUnfairLock<VideoFlow?>,
-    acknowledged: @escaping @Sendable () -> Void, ended: @escaping @Sendable () -> Void
+func readMediaFeedback(
+    from connection: NWConnection, received: @escaping @Sendable ([(VideoFeedback, UInt32)], Double) -> Void,
+    ended: @escaping @Sendable () -> Void
 ) {
     final class Reader: @unchecked Sendable {
         // Only touched from the connection's queue, which calls back serially.
@@ -564,16 +582,7 @@ private func readVideoFeedback(
             if let data, reader.valid {
                 reader.buffer.append(data)
                 if let records = takeVideoFeedback(from: &reader.buffer) {
-                    let now = ProcessInfo.processInfo.systemUptime
-                    flow.withLock { state in
-                        for (kind, sequence) in records {
-                            switch kind {
-                            case .ack: state?.acknowledge(sequence, now: now)
-                            case .keyFrame: state?.requestKeyFrame()
-                            }
-                        }
-                    }
-                    if records.contains(where: { $0.0 == .ack }) { acknowledged() }
+                    received(records, ProcessInfo.processInfo.systemUptime)
                 } else {
                     reader.valid = false
                     reader.buffer = Data()
@@ -778,7 +787,7 @@ final class VideoReceiver {
             action: "video", display: settings.display, edge: settings.edge,
             quality: settings.quality, fps: settings.fps, audio: settings.audio,
             hevc: settings.hevc ? true : nil, chroma444: settings.chroma444 ? true : nil,
-            feedback: settings.feedback ? true : nil
+            feedback: settings.feedback ? true : nil, cursor: true
         )
         let request = try JSONEncoder().encode(action)
         process.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/koko-agent")

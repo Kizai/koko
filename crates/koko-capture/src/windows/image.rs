@@ -187,7 +187,7 @@ mod tests {
 
     #[test]
     fn wic_round_trips_scaled_png_and_jpeg() {
-        let _apartment = super::super::Apartment::new().unwrap();
+        let _apartment = super::super::CaptureThread::new().unwrap();
         // Synthetic uniform pixels exercise the WIC encoding and decoding path
         // without reading from an interactive desktop.
         let pixels = Pixels {

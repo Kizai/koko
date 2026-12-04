@@ -51,6 +51,10 @@ impl WindowsInput {
         self.0.key(key)
     }
 
+    pub fn prepare(&mut self) -> Result<(), InputError> {
+        self.0.ready()
+    }
+
     pub fn text(&mut self, text: &str) -> Result<(), InputError> {
         self.0.text(text)
     }

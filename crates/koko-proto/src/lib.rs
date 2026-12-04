@@ -1,5 +1,7 @@
 //! Shared protocol types, request validation and size limits for Koko.
 
+pub mod audio;
+
 use serde::{Deserialize, Serialize};
 
 pub const ALPN: &[u8] = b"koko/1";
@@ -290,9 +292,21 @@ pub enum RemoteCommand {
         /// host can skip frames that would only queue up and adapt its bitrate to the link.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         feedback: bool,
+        /// The controller can hide its local pointer while the video includes the host cursor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<bool>,
     },
     /// Subscribes to live desktop audio on its own QUIC stream, avoiding video head-of-line blocking.
-    Audio,
+    Audio {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        timestamps: bool,
+        /// Receive bounded, redundant audio packets on a dedicated QUIC connection.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        datagrams: bool,
+        /// Accept cumulative receipt acknowledgements for live AAC bitrate and pacing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        feedback: bool,
+    },
     /// Reads (`level: None`) or sets (`level: Some(0..=100)`) the host's system output volume.
     AudioVolume {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -561,6 +575,8 @@ pub enum RemoteReply {
     Displays {
         host_name: String,
         displays: Vec<RemoteDisplay>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_video_edge: Option<u16>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         video: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -669,7 +685,7 @@ pub fn valid_remote_command(command: &RemoteCommand) -> bool {
             edge,
             quality,
             ..
-        } => valid_capture(*display, *edge, *quality),
+        } => valid_capture(*display, *edge, *quality, 4096),
         RemoteCommand::Video {
             display,
             edge,
@@ -677,8 +693,8 @@ pub fn valid_remote_command(command: &RemoteCommand) -> bool {
             fps,
             ..
         } => {
-            valid_capture(*display, *edge, *quality)
-                && matches!(fps, 30 | 60 | 90 | 120 | 144 | 165 | 240)
+            valid_capture(*display, *edge, *quality, 8192)
+                && matches!(fps, 30 | 60 | 90 | 100 | 120 | 144 | 165 | 240)
         }
         RemoteCommand::AudioVolume { level } => level.is_none_or(|value| value <= 100),
         RemoteCommand::Pointer {
@@ -704,14 +720,14 @@ pub fn valid_remote_command(command: &RemoteCommand) -> bool {
         | RemoteCommand::ReleaseControl
         | RemoteCommand::Screenshot
         | RemoteCommand::Wallpaper
-        | RemoteCommand::Audio
+        | RemoteCommand::Audio { .. }
         | RemoteCommand::Displays
         | RemoteCommand::Key { .. } => true,
     }
 }
 
-fn valid_capture(display: u32, edge: u16, quality: u8) -> bool {
-    display != 0 && (320..=4096).contains(&edge) && (20..=95).contains(&quality)
+fn valid_capture(display: u32, edge: u16, quality: u8, max_edge: u16) -> bool {
+    display != 0 && (320..=max_edge).contains(&edge) && (20..=95).contains(&quality)
 }
 
 #[cfg(test)]
@@ -730,7 +746,14 @@ mod tests {
         assert!(RemoteCommand::Displays.allowed_for(Scope::Observer));
         assert!(RemoteCommand::Wallpaper.allowed_for(Scope::Observer));
         assert!(!RemoteCommand::ReleaseControl.allowed_for(Scope::Observer));
-        assert!(!RemoteCommand::Audio.allowed_for(Scope::AgentSafe));
+        assert!(
+            !RemoteCommand::Audio {
+                timestamps: true,
+                feedback: true,
+                datagrams: true
+            }
+            .allowed_for(Scope::AgentSafe)
+        );
         assert!(!RemoteCommand::AudioVolume { level: None }.allowed_for(Scope::Observer));
         let video = |audio| RemoteCommand::Video {
             display: 1,
@@ -741,6 +764,7 @@ mod tests {
             hevc: false,
             chroma444: false,
             feedback: false,
+            cursor: None,
         };
         assert!(video(false).allowed_for(Scope::Observer));
         assert!(!video(true).allowed_for(Scope::AgentSafe));
@@ -808,6 +832,29 @@ mod tests {
     }
 
     #[test]
+    fn audio_clock_is_opt_in() {
+        let old = r#"{"action":"audio"}"#;
+        let parsed: RemoteCommand = serde_json::from_str(old).unwrap();
+        assert!(matches!(
+            parsed,
+            RemoteCommand::Audio {
+                timestamps: false,
+                feedback: false,
+                datagrams: false
+            }
+        ));
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), old);
+        let timed = RemoteCommand::Audio {
+            timestamps: true,
+            feedback: true,
+            datagrams: true,
+        };
+        assert!(valid_remote_command(&timed));
+        assert!(timed.allowed_for(Scope::Human));
+        assert!(!timed.allowed_for(Scope::Observer));
+    }
+
+    #[test]
     fn video_feedback_is_opt_in_and_records_have_fixed_sizes() {
         let old = r#"{"action":"video","display":1,"edge":1280,"quality":70,"fps":60}"#;
         let parsed: RemoteCommand = serde_json::from_str(old).unwrap();
@@ -815,18 +862,56 @@ mod tests {
             parsed,
             RemoteCommand::Video {
                 feedback: false,
+                cursor: None,
                 ..
             }
         ));
         assert!(!serde_json::to_string(&parsed).unwrap().contains("feedback"));
-        let new =
-            r#"{"action":"video","display":1,"edge":1280,"quality":70,"fps":60,"feedback":true}"#;
+        let new = r#"{"action":"video","display":1,"edge":1280,"quality":70,"fps":60,"feedback":true,"cursor":true}"#;
         assert!(matches!(
             serde_json::from_str(new).unwrap(),
-            RemoteCommand::Video { feedback: true, .. }
+            RemoteCommand::Video {
+                feedback: true,
+                cursor: Some(true),
+                ..
+            }
         ));
         assert_eq!(feedback_length(FEEDBACK_ACK), Some(5));
         assert_eq!(feedback_length(FEEDBACK_KEY_FRAME), Some(1));
         assert_eq!(feedback_length(0), None);
+    }
+
+    #[test]
+    fn accepts_supported_high_refresh_2k_requests() {
+        for fps in [100, 144, 240] {
+            let request = RemoteCommand::Video {
+                display: 1,
+                edge: 2560,
+                quality: 95,
+                fps,
+                audio: false,
+                hevc: true,
+                chroma444: false,
+                feedback: true,
+                cursor: Some(true),
+            };
+            assert!(valid_remote_command(&request));
+        }
+    }
+
+    #[test]
+    fn native_video_edge_does_not_expand_screenshot_requests() {
+        for (edge, video_valid) in [(4096, true), (5120, true), (8192, true), (8193, false)] {
+            let video: RemoteCommand = serde_json::from_value(serde_json::json!({
+                "action":"video", "display":1, "edge":edge, "quality":75, "fps":144
+            }))
+            .unwrap();
+            let still: RemoteCommand = serde_json::from_value(serde_json::json!({
+                "action":"capture", "display":1, "edge":edge, "quality":75, "format":"jpeg"
+            }))
+            .unwrap();
+            assert_eq!(valid_remote_command(&video), video_valid);
+            assert_eq!(valid_remote_command(&still), edge <= 4096);
+        }
     }
 }

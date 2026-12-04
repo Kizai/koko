@@ -1478,6 +1478,7 @@ dependencies = [
  "base64 0.22.1",
  "koko-capture",
  "koko-input",
+ "koko-p2p",
  "koko-proto",
  "serde",
  "serde_json",

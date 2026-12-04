@@ -25,19 +25,32 @@ struct Active {
 }
 
 impl DesktopWorker {
-    pub(super) fn new(
-        mut handle: impl FnMut(&DesktopRequest) -> RemoteReply + Send + 'static,
-    ) -> io::Result<Self> {
+    pub(super) fn new<Backend>(
+        initialize: impl FnOnce() -> io::Result<Backend> + Send + 'static,
+    ) -> io::Result<Self>
+    where
+        Backend: FnMut(&DesktopRequest) -> RemoteReply,
+    {
         let (jobs, mut queued) = mpsc::channel::<Job>(1);
+        let (ready, initialized) = std::sync::mpsc::channel();
         // A GPU driver or shell call can stall. This thread owns no child-process
         // handles and is independent of Tokio's runtime shutdown.
         thread::Builder::new()
             .name("koko-desktop-capture".into())
             .spawn(move || {
+                let mut handle = match initialize() {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                let _ = ready.send(Ok(()));
                 while let Some((request, result)) = queued.blocking_recv() {
                     let _ = result.send(handle(&request));
                 }
             })?;
+        initialized.recv().map_err(io::Error::other)??;
         Ok(Self { jobs, active: None })
     }
 
@@ -120,17 +133,19 @@ mod tests {
         let mut entered = Some(entered);
         let (last_entered, last_started) = oneshot::channel();
         let mut last_entered = Some(last_entered);
-        let mut worker = DesktopWorker::new(move |request| {
-            let entered = match request.id {
-                42 => entered.take(),
-                45 => last_entered.take(),
-                _ => None,
-            };
-            if let Some(entered) = entered {
-                let _ = entered.send(());
-                let _ = blocked.recv();
-            }
-            RemoteReply::Ok
+        let mut worker = DesktopWorker::new(move || {
+            Ok(move |request: &DesktopRequest| {
+                let entered = match request.id {
+                    42 => entered.take(),
+                    45 => last_entered.take(),
+                    _ => None,
+                };
+                if let Some(entered) = entered {
+                    let _ = entered.send(());
+                    let _ = blocked.recv();
+                }
+                RemoteReply::Ok
+            })
         })
         .unwrap();
         let request = |id| DesktopRequest {

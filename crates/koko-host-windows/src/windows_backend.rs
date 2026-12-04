@@ -9,12 +9,17 @@ use koko_proto::{ImageFormat, KeyboardPlatform, RemoteCommand, RemoteReply};
 
 pub struct WindowsDesktopBackend {
     name: String,
+    desktop: capture::CaptureThread,
+    clipboard: bool,
 }
 
 impl WindowsDesktopBackend {
-    pub fn new(name: String) -> windows::core::Result<Self> {
-        capture::enable_per_monitor_dpi()?;
-        Ok(Self { name })
+    pub fn new(name: String, clipboard: bool) -> windows::core::Result<Self> {
+        Ok(Self {
+            name,
+            desktop: capture::CaptureThread::new()?,
+            clipboard,
+        })
     }
 }
 
@@ -25,10 +30,11 @@ impl DesktopBackend for WindowsDesktopBackend {
             Displays => match capture::displays() {
                 Ok(displays) if !displays.is_empty() => RemoteReply::Displays {
                     host_name: self.name.clone(),
+                    max_video_edge: Some(2560),
                     displays,
-                    video: false,
-                    clipboard: false,
-                    clipboard_stream: false,
+                    video: true,
+                    clipboard: self.clipboard,
+                    clipboard_stream: self.clipboard,
                     control: None,
                 },
                 Ok(_) => RemoteReply::error("display_unavailable"),
@@ -37,7 +43,7 @@ impl DesktopBackend for WindowsDesktopBackend {
                     RemoteReply::error("desktop_unavailable")
                 }
             },
-            Screenshot => match capture::capture(None, 1600, 80, ImageFormat::Png, true) {
+            Screenshot => match self.desktop.capture(None, 1600, 80, ImageFormat::Png, true) {
                 Ok(image) => RemoteReply::Frame {
                     png: STANDARD.encode(image.bytes),
                 },
@@ -49,14 +55,14 @@ impl DesktopBackend for WindowsDesktopBackend {
                 quality,
                 format,
                 cursor,
-            } => image_reply(capture::capture(
+            } => image_reply(self.desktop.capture(
                 Some(*display),
                 *edge,
                 *quality,
                 format.unwrap_or(ImageFormat::Jpeg),
                 cursor.unwrap_or(false),
             )),
-            Wallpaper => image_reply(capture::wallpaper()),
+            Wallpaper => image_reply(self.desktop.wallpaper()),
             _ => RemoteReply::error("desktop_unavailable"),
         }
     }
@@ -72,6 +78,15 @@ impl WindowsDesktopInput {
 
     pub fn release(&mut self) {
         let _ = input_reply(self.0.release());
+    }
+
+    pub fn clipboard_key(&mut self, key: koko_proto::RemoteKey) -> RemoteReply {
+        self.release();
+        input_reply(self.0.key(key))
+    }
+
+    pub fn check_clipboard_input(&mut self) -> RemoteReply {
+        input_reply(self.0.prepare())
     }
 }
 

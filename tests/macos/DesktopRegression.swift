@@ -11,6 +11,7 @@ struct DesktopRegression {
         _ = NSApplication.shared
         try checkPermissionUpgrade()
         try checkPermissionRefresh()
+        try checkApprovedAgentSession()
         try checkAdvancedSettings()
         try await checkReleaseUpdates()
         if let version = ProcessInfo.processInfo.environment["KOKO_TEST_LIVE_UPDATES"] {
@@ -54,6 +55,15 @@ struct DesktopRegression {
         defer { observer.cancel() }
         connection.refreshDesktopPermissions()
         guard changes == 0 else { throw Failure("权限未变化时，复查不应触发界面刷新") }
+    }
+
+    @MainActor private static func checkApprovedAgentSession() throws {
+        let connection = LocalConnection()
+        connection.updatePairingStatus(#"Agent session: abc123 {"name":"Windows keyboard test","scope":"agent_safe"}"#)
+        guard connection.agentSession == AgentSession(fingerprint: "abc123", name: "Windows keyboard test", scope: "agent_safe")
+        else { throw Failure("被控端应识别 daemon 在配对确认后发出的 Agent 会话记录") }
+        connection.updatePairingStatus("Agent session closed")
+        guard connection.agentSession == nil else { throw Failure("已结束的 Agent 会话应清除") }
     }
 
     private static func checkAdvancedSettings() throws {
@@ -263,7 +273,7 @@ struct DesktopRegression {
         }
         guard steady.bitrate == 50_000_000 else { throw Failure("单个慢帧不应降低码率：\(steady.bitrate)") }
 
-        // A still screen sends almost nothing; the first frame after it is back at full bitrate.
+        // An idle desktop provides no evidence that a bandwidth limit has disappeared.
         for step in 201...240 {
             now = Double(step) * 0.05
             let frame = flow.send(now: now)
@@ -271,8 +281,8 @@ struct DesktopRegression {
         }
         guard flow.bitrate < 50_000_000 else { throw Failure("再次拥塞时应降低码率") }
         _ = flow.takeBitrateChange()
-        guard flow.admits(now: now + 1.5), flow.takeBitrateChange() == 50_000_000 else {
-            throw Failure("画面静止一段时间后应恢复满码率")
+        guard flow.admits(now: now + 1.5), flow.takeBitrateChange() == nil else {
+            throw Failure("静止桌面恢复运动时应保留已测得的网络码率")
         }
 
         // A controller without feedback is never held back for long.
@@ -298,12 +308,30 @@ struct DesktopRegression {
     }
 
     @MainActor private static func checkMediaPipeline() throws {
+        var flow = AudioFlow()
+        var lastSent: UInt32 = 0
+        for n in 0..<300 {
+            if flow.admit(UInt32(n), duration: 0.01, now: Double(n) * 0.01) { lastSent = UInt32(n) }
+        }
+        guard flow.bitrate == 48_000, lastSent > 250 else {
+            throw Failure("声音未确认时应限制积压并降低码率")
+        }
+        flow.acknowledge(lastSent, now: 3)
+        for n in 301..<2400 {
+            let now = Double(n) * 0.01
+            guard flow.admit(UInt32(n), duration: 0.01, now: now) else {
+                throw Failure("声音通道收到确认后应恢复发送")
+            }
+            flow.acknowledge(UInt32(n), now: now + 0.02)
+        }
+        guard flow.bitrate == 128_000 else { throw Failure("网络稳定后应恢复声音质量") }
         let encoder = try LowDelayAACEncoder()
         guard let decoder = LowDelayAACDecoder() else { throw Failure("无法初始化音频解码器") }
         var packets: [Data] = []
         var phase = 0.0
         let step = 2.0 * Double.pi * 440.0 / 48_000.0
-        for _ in 0..<500 {
+        for block in 0..<500 {
+            if block == 250 { encoder.setBitrate(48_000) }
             var left = [Float](repeating: 0, count: 960)
             var right = [Float](repeating: 0, count: 960)
             for i in 0..<960 {
@@ -317,6 +345,10 @@ struct DesktopRegression {
         guard let header = encoder.formatHeader, decoder.configure(header: header) else {
             throw Failure("AAC 编码器未生成有效的格式头")
         }
+        let window = min(80, packets.count / 4)
+        let earlyBytes = packets.dropFirst(10).prefix(window).reduce(0) { $0 + $1.count }
+        let lateBytes = packets.suffix(window).reduce(0) { $0 + $1.count }
+        guard lateBytes < earlyBytes else { throw Failure("AAC 降码率后实际负载未下降") }
         let expectedPackets = (500 * 960) / encoder.framesPerPacket
         guard packets.count == expectedPackets else {
             throw Failure("音频包数量不连续：期望 \(expectedPackets)，实际 \(packets.count)")

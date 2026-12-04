@@ -13,6 +13,7 @@ struct VideoPipelineInfo: Equatable {
     /// Reported by hosts that support feedback.
     var hardwareEncode: Bool?
     var capture: String?
+    var cursorIncluded: Bool?
     /// The bitrate the host currently encodes at, which drops while the link is congested.
     var targetBitrate: Int?
 }
@@ -236,6 +237,7 @@ final class MetalVideoRenderer: @unchecked Sendable {
         shared.withLock {
             if let encoder = update.encoder { $0.info.hardwareEncode = encoder == "hardware" }
             if let capture = update.capture { $0.info.capture = capture }
+            if let cursor = update.cursorIncluded { $0.info.cursorIncluded = cursor }
             if let bitrate = update.bitrate { $0.info.targetBitrate = bitrate }
         }
     }
