@@ -341,6 +341,7 @@ def run_session(state, source_dirty):
         remote({"action": "ui_tree", "max_nodes": 50}, "ui_tree")
         remote({"action": "screenshot"}, "frame")
         remote({"action": "wallpaper"}, "image")
+        remote({"action": "audio_volume"}, "audio_volume")
         for fmt in ("png", "jpeg"):
             remote(dict(action="capture", display=display, edge=960, quality=70, format=fmt), "image")
         reports = {}
@@ -447,6 +448,12 @@ def verify_exchanges(requests, replies, expected):
                 continue
             if status == "ui_tree" and not isinstance(reply.get("nodes"), list):
                 continue
+            if status == "audio_volume":
+                if "level" in request:
+                    continue
+                level, muted = reply.get("level"), reply.get("muted")
+                if type(level) is not int or not 0 <= level <= 100 or type(muted) is not bool:
+                    continue
             unused.remove(number)
             break
         else:
