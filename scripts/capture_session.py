@@ -449,6 +449,8 @@ def verify_exchanges(requests, replies, expected):
             if status == "ui_tree" and not isinstance(reply.get("nodes"), list):
                 continue
             if status == "audio_volume":
+                if "level" in request:
+                    continue
                 level, muted = reply.get("level"), reply.get("muted")
                 if type(level) is not int or not 0 <= level <= 100 or type(muted) is not bool:
                     continue
