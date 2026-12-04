@@ -24,3 +24,6 @@ rustc-ice-*.txt
 #.idea/
 
 .DS_Store
+# Python bytecode caches from test scripts
+__pycache__/
+*.pyc

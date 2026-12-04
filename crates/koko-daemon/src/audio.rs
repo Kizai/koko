@@ -17,6 +17,7 @@ pub(crate) async fn relay(
     let mut generation = 0u32;
     let mut previous = Vec::new();
     let mut frames = 0u32;
+    let mut sample_rate = 48_000u32;
     let mut marker = None;
     let mut anchor = None;
     let mut checked = None::<Instant>;
@@ -31,6 +32,8 @@ pub(crate) async fn relay(
         input.read_exact(body).await?;
         match body[0] {
             5 if body.len() > 15 => {
+                // Format header: kind, format ID, sample rate, channels, frames per packet.
+                sample_rate = u32::from_be_bytes(body[5..9].try_into().unwrap()).max(1);
                 frames = u32::from_be_bytes(body[11..15].try_into().unwrap());
                 generation = generation.wrapping_add(1);
                 previous.clear();
@@ -38,8 +41,9 @@ pub(crate) async fn relay(
                 anchor = None;
             }
             10 => {
-                let info: serde_json::Value = serde_json::from_slice(&body[1..])?;
-                if let Some(pts) = info["audioPTSUs"].as_i64() {
+                // A record that is not valid JSON is passed on; it must not end the audio.
+                let info = serde_json::from_slice::<serde_json::Value>(&body[1..]).ok();
+                if let Some(pts) = info.as_ref().and_then(|info| info["audioPTSUs"].as_i64()) {
                     marker = Some(pts);
                     continue;
                 }
@@ -52,7 +56,8 @@ pub(crate) async fn relay(
                 let pts = anchor
                     .and_then(|(base, time)| {
                         let n = u64::from(seq.wrapping_sub(base));
-                        let delta = n.checked_mul(u64::from(frames))?.checked_mul(1000)? / 48;
+                        let delta = n.checked_mul(u64::from(frames))?.checked_mul(1_000_000)?
+                            / u64::from(sample_rate);
                         time.checked_add(i64::try_from(delta).ok()?)
                     })
                     .unwrap_or(-1);

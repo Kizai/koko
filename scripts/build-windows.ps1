@@ -101,7 +101,7 @@ try {
     & (Join-Path $framework 'csc.exe') /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ /codepage:65001 `
         "/out:$app" "/win32manifest:$appDir\KoKo.manifest" "/win32icon:$icon" "/resource:$appDir\MainWindow.xaml,MainWindow.xaml" `
         "/resource:$appDir\RemoteSession.xaml,RemoteSession.xaml" "/resource:$logo,KokoLogo.png" "/resource:$icon,KoKo.ico" `
-        "/resource:$appDir\assets\device-cover.png,DeviceCover.png" @references @sources
+        "/resource:$appDir\assets\device-cover.jpg,DeviceCover.jpg" @references @sources
     if ($LASTEXITCODE -ne 0) { throw "KoKo Windows UI build failed ($LASTEXITCODE)" }
 
     $files = @(

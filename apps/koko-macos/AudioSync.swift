@@ -556,7 +556,12 @@ struct AudioFlow {
 func streamDesktopAudio(socket: String, timestamps: Bool, feedback: Bool) async {
     let connection = NWConnection(to: .unix(path: socket), using: .tcp)
     let queue = DispatchQueue(label: "KoKo.audio.capture")
-    let (samples, continuation) = AsyncStream<CMSampleBuffer>.makeStream(bufferingPolicy: .bufferingNewest(4))
+    // A controller with feedback bounds the backlog itself, so a short buffer keeps latency low.
+    // Without feedback (Mac controllers) a dropped capture buffer is an audible click, and the
+    // controller already discards audio queued past 80 ms, so keep room for a busy moment.
+    let (samples, continuation) = AsyncStream<CMSampleBuffer>.makeStream(
+        bufferingPolicy: .bufferingNewest(feedback ? 4 : 32)
+    )
     connection.start(queue: queue)
     let flow = OSAllocatedUnfairLock(initialState: AudioFlow())
     if feedback {

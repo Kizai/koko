@@ -273,6 +273,28 @@ struct DesktopRegression {
         }
         guard steady.bitrate == 50_000_000 else { throw Failure("单个慢帧不应降低码率：\(steady.bitrate)") }
 
+        // One slowdown on a good LAN lowers the bitrate once; after a still moment it is back.
+        var lan = VideoFlow(fps: 60, bitrate: 50_000_000)
+        var at = 0.0
+        for step in 0..<220 {
+            at = Double(step) / 60
+            let frame = lan.send(now: at)
+            lan.acknowledge(frame, now: at + ((180..<216).contains(step) ? 0.1 : 0.003))
+        }
+        guard lan.bitrate < 50_000_000 else { throw Failure("短暂拥塞时应先降低码率") }
+        _ = lan.takeBitrateChange()
+        guard lan.admits(now: at + 1.5), lan.takeBitrateChange() == 50_000_000 else {
+            throw Failure("局域网偶发拥塞后，画面静止再动时应恢复满码率：\(lan.bitrate)")
+        }
+        // While the picture keeps moving, it climbs back to the proven bitrate within seconds.
+        var moving = VideoFlow(fps: 60, bitrate: 50_000_000)
+        for step in 0..<420 {
+            at = Double(step) / 60
+            let frame = moving.send(now: at)
+            moving.acknowledge(frame, now: at + ((180..<216).contains(step) ? 0.1 : 0.003))
+        }
+        guard moving.bitrate == 50_000_000 else { throw Failure("偶发拥塞后画面持续变化时应较快回到满码率：\(moving.bitrate)") }
+
         // An idle desktop provides no evidence that a bandwidth limit has disappeared.
         for step in 201...240 {
             now = Double(step) * 0.05

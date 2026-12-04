@@ -156,7 +156,7 @@ namespace KoKo.WindowsApp
                 window = (Window)XamlReader.Load(stream);
             window.Icon = BrandIcon();
             At<Image>("Brand").Source = window.Icon;
-            using (var cover = Assembly.GetExecutingAssembly().GetManifestResourceStream("DeviceCover.png"))
+            using (var cover = Assembly.GetExecutingAssembly().GetManifestResourceStream("DeviceCover.jpg"))
                 At<Border>("CoverPhoto").Background = new ImageBrush(LoadImage(cover)) { Stretch = Stretch.UniformToFill };
             Label("DeviceName", name);
             At<ListBox>("Devices").ItemsSource = devices;

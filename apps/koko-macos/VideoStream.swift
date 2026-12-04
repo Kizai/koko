@@ -112,6 +112,12 @@ struct VideoFlow {
     private var congestedChecks = 0
     private var congestedAt = -Double.infinity
     private var raisedAt = -Double.infinity
+    private var sentAt = -Double.infinity
+    /// The highest bitrate the link has carried for three seconds without congestion. A single
+    /// congestion episode does not lower it, because a busy moment on a LAN looks the same; a
+    /// second one within ten seconds shows a real limit, and it follows the bitrate down.
+    private var stableBitrate: Int
+    private var stableCongestedAt = -Double.infinity
     private var bitrateChanged = false
     private var keyFrameRequested = false
     private var keyFrameAt = -Double.infinity
@@ -120,6 +126,7 @@ struct VideoFlow {
         interval = 1 / Double(max(1, fps))
         maxBitrate = bitrate
         self.bitrate = bitrate
+        stableBitrate = bitrate
     }
 
     /// The lowest bitrate congestion may push the stream to.
@@ -134,6 +141,10 @@ struct VideoFlow {
     /// Whether to capture another frame now. A controller that never acknowledges within two
     /// seconds is treated as one without feedback and is never held back.
     mutating func admits(now: Double) -> Bool {
+        // A still screen sends almost nothing, so nothing could show the link recovering. The
+        // first frame after a quiet second returns to the bitrate the link has proven it carries:
+        // the full bitrate after a one-off slowdown, the measured limit on a constrained link.
+        if now - sentAt > 1, now - congestedAt > 1, bitrate < stableBitrate { setBitrate(stableBitrate) }
         if !acknowledged, let startedAt, now - startedAt > 2 { return true }
         guard unacknowledged.count >= window else { return true }
         heldFrames += 1
@@ -143,6 +154,7 @@ struct VideoFlow {
     /// Records a frame about to be sent and returns its sequence number.
     mutating func send(now: Double) -> UInt32 {
         if startedAt == nil { startedAt = now }
+        sentAt = now
         let sequence = nextSequence
         nextSequence &+= 1
         unacknowledged.append((sequence, now))
@@ -169,12 +181,24 @@ struct VideoFlow {
         heldFrames = 0
         congestedChecks = congested ? congestedChecks + 1 : 0
         if congestedChecks >= 2 {
-            setBitrate(max(minimumBitrate, Int(Double(bitrate) * (severe ? 0.65 : 0.85))))
+            let lowered = max(minimumBitrate, Int(Double(bitrate) * (severe ? 0.65 : 0.85)))
+            if bitrate <= stableBitrate {
+                if now - stableCongestedAt <= 10 { stableBitrate = lowered }
+                stableCongestedAt = now
+            }
+            setBitrate(lowered)
             congestedAt = now
             congestedChecks = 0
-        } else if !congested, now - congestedAt >= 1, now - raisedAt >= 0.5, bitrate < maxBitrate {
-            setBitrate(min(maxBitrate, Int(Double(bitrate) * 1.15)))
-            raisedAt = now
+        } else if !congested {
+            if now - congestedAt >= 3 { stableBitrate = max(stableBitrate, bitrate) }
+            if now - congestedAt >= 1, now - raisedAt >= 0.5, bitrate < maxBitrate {
+                // Back up to the proven bitrate quickly; probe above it gently.
+                let raised = bitrate < stableBitrate
+                    ? min(stableBitrate, Int(Double(bitrate) * 1.5))
+                    : min(maxBitrate, Int(Double(bitrate) * 1.15))
+                setBitrate(raised)
+                raisedAt = now
+            }
         }
     }
 
