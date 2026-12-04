@@ -1,5 +1,5 @@
 use super::{DAEMON, LIMIT, SyntheticDesktop, event, pair};
-use iroh::EndpointAddr;
+use iroh::{EndpointAddr, SecretKey, endpoint::RecvStream};
 use koko_host_windows::{Command, DesktopRequest, Event, Host, Origin};
 use koko_p2p::{load_identity, remote::RemoteClient};
 use koko_proto::{FEEDBACK_ACK, FEEDBACK_KEY_FRAME, ImageFormat, RemoteCommand, RemoteReply};
@@ -39,7 +39,24 @@ async fn connect_video(host: &mut Host) -> io::Result<impl AsyncRead + AsyncWrit
     Ok(pipe)
 }
 
-async fn exercise_video(host: &mut Host, client: RemoteClient) -> Result<(), Box<dyn Error>> {
+async fn check_probe(
+    pipe: &mut (impl AsyncWrite + Unpin),
+    frames: &mut RecvStream,
+    probe: &[u8],
+) -> Result<(), Box<dyn Error>> {
+    pipe.write_all(probe).await?;
+    let mut received = vec![0; probe.len()];
+    frames.read_exact(&mut received).await?;
+    assert_eq!(received, probe);
+    Ok(())
+}
+
+async fn exercise_video(
+    host: &mut Host,
+    controller: SecretKey,
+    endpoint: EndpointAddr,
+) -> Result<(), Box<dyn Error>> {
+    let client = RemoteClient::connect(controller.clone(), endpoint.clone()).await?;
     let video = RemoteCommand::Video {
         display: 7,
         edge: 1280,
@@ -54,7 +71,7 @@ async fn exercise_video(host: &mut Host, client: RemoteClient) -> Result<(), Box
     let mut pipe = connect_video(host).await?;
     // These are protocol feedback messages and opaque transport bytes, respectively.
     // No capture output or macOS video format is asserted here.
-    let controls = [
+    const CONTROLS: [u8; 14] = [
         0,
         0,
         0,
@@ -70,16 +87,12 @@ async fn exercise_video(host: &mut Host, client: RemoteClient) -> Result<(), Box
         1,
         FEEDBACK_KEY_FRAME,
     ];
-    feedback.write_all(&controls).await?;
+    feedback.write_all(&CONTROLS).await?;
     feedback.finish()?;
-    let mut received = [0; 14];
+    let mut received = [0; CONTROLS.len()];
     pipe.read_exact(&mut received).await?;
-    assert_eq!(received, controls);
-    const PROBE: &[u8] = b"video-transport";
-    pipe.write_all(PROBE).await?;
-    let mut received = [0; PROBE.len()];
-    frames.read_exact(&mut received).await?;
-    assert_eq!(received.as_slice(), PROBE);
+    assert_eq!(received, CONTROLS);
+    check_probe(&mut pipe, &mut frames, b"first video stream").await?;
 
     let capture = RemoteCommand::Capture {
         display: 7,
@@ -111,6 +124,7 @@ async fn exercise_video(host: &mut Host, client: RemoteClient) -> Result<(), Box
             Ok::<_, Box<dyn Error>>(())
         },
     )?;
+    check_probe(&mut pipe, &mut frames, b"after still capture and text").await?;
 
     frames.stop(0u32.into())?;
     assert_eq!(
@@ -121,15 +135,21 @@ async fn exercise_video(host: &mut Host, client: RemoteClient) -> Result<(), Box
 
     let mut replacement = client.open_command(&video).await?;
     let mut pipe = connect_video(host).await?;
-    pipe.write_all(PROBE).await?;
-    replacement.read_exact(&mut received).await?;
-    assert_eq!(received.as_slice(), PROBE);
+    check_probe(&mut pipe, &mut replacement, b"reopened video stream").await?;
     client.close().await;
     assert_eq!(
         pipe.read(&mut [0]).await?,
         0,
         "disconnect closes the video pipe"
     );
+
+    let client = RemoteClient::connect(controller, endpoint).await?;
+    let mut reconnected = client.open_command(&video).await?;
+    let mut pipe = connect_video(host).await?;
+    check_probe(&mut pipe, &mut reconnected, b"video stream after reconnect").await?;
+    drop(pipe);
+    assert!(reconnected.read_to_end(1).await?.is_empty());
+    client.close().await;
     Ok(())
 }
 
@@ -157,8 +177,7 @@ async fn real_desktop_bridge_serves_and_reopens_a_video_pipe() -> Result<(), Box
             .ok_or("missing address")?
             .parse()?;
         let endpoint = EndpointAddr::new(id).with_ip_addr(address);
-        let client = RemoteClient::connect(load_identity(&key)?, endpoint).await?;
-        exercise_video(&mut host, client).await
+        exercise_video(&mut host, load_identity(&key)?, endpoint).await
     })
     .await;
     assert!(host.shutdown(Duration::from_secs(5)).await?.success());
