@@ -202,7 +202,7 @@ Windows 控制端按 Set 1 make 和 E0 区分主回车与小键盘回车、独�
 
 进程需要声明 Per-Monitor DPI Aware V2，所有坐标按物理像素和显示器矩形换算。
 
-交付顺序为 1.1 → 1.2 → 1.3 → 1.4 → 1.6 → 1.7 → 1.5。1.3 复用 0B.5，1.5 复用 0B.6。两项封装仍需按 0.6 的实机样例核对。1.1 与 1.2 的代码及自动测试已交付，编译、Clippy 和单元测试见两项对应的 CI。两项实机结果均为待验证，安装、启动及逐项验收见[显示器、截图、键鼠与生命周期实机验收](./windows-1.2-acceptance.md)。1.3 尚未开始，等待 1.1 和 1.2 实机结果。0B.5 与 0B.6 仍等待 macOS 实机样例。
+交付顺序为 1.1 → 1.2 → 1.3 → 1.4 → 1.6 → 1.7 → 1.5。1.3 复用 0B.5，1.5 复用 0B.6。两项封装仍需按 0.6 的实机样例核对。1.1 与 1.2 的代码及自动测试已交付，编译、Clippy 和单元测试见两项对应的 CI。两项实机结果均为待验证，安装、启动及逐项验收见[显示器、截图、键鼠与生命周期实机验收](./windows-1.2-acceptance.md)。1.3 先用真实 daemon 子进程验证视频管道、反馈、停流与重连。实时采集和编码接入等待 1.1、1.2 实机结果及 0B.5 的 macOS 样例。0B.6 也仍等待 macOS 实机样例。
 
 1.2 的控制台开启跨系统键位映射，可追加 `--no-cross-system-shortcuts` 关闭。人类键鼠请求与采集任务分别处理。仅在确认前台进程完整性高于主机时提前返回 `input_failed`。前台窗口为空时允许点击恢复焦点；无法完成完整性比较时由 Windows UIPI 及 SendInput 结果判定，实际注入失败仍返回 `input_failed`。释放事件不受此前台预检限制。Agent 与已审批 Agent 的注入留到阶段 3 实时策略接入。 [Microsoft SendInput](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput) · [键盘输入记录](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-keybdinput) · [鼠标输入记录](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-mouseinput)
 
@@ -275,7 +275,7 @@ Windows 控制端按 Set 1 make 和 E0 区分主回车与小键盘回车、独�
 | --- | --- |
 | 0 工作区跨平台化 | 本轮代码与文档交付已完成，仅 0.6 的 Mac 实机样例及相应测试待补。Windows 实机验收纳入阶段 1。 |
 | 0B 可脱离实机的平台逻辑 | 0.6 采集脚本 #10 已合入。0B.1 已合入，0B.2 已交付。0B.3 已交付可移植键位映射。0B.4 已交付双向滚动量换算，方向待阶段 1 实机复核。0B.7 已交付可移植 UI 树映射，UI Automation 接入留到阶段 3。0B.8 已交付可移植高危规则判定，实机审批留到阶段 3。0B.5、0B.6 等待 Mac 实机样例 |
-| 1 Windows 被控端 | 1.1 与 1.2 的显示器、截图及键鼠代码已交付，实机待验证。见[联合验收清单](./windows-1.2-acceptance.md)。1.3 等待实机结果。 |
+| 1 Windows 被控端 | 1.1 与 1.2 的显示器、截图及键鼠代码已交付，实机待验证。见[联合验收清单](./windows-1.2-acceptance.md)。1.3 先验证视频管道，实时采集和编码待接入。 |
 | 2 Windows 应用与控制端 | 未开始 |
 | 3 Agent 能力对齐 | 未开始 |
 

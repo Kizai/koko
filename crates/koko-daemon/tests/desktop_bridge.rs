@@ -11,6 +11,10 @@ use tokio::{
 const LIMIT: Duration = Duration::from_secs(25);
 const DAEMON: &str = env!("CARGO_BIN_EXE_koko-daemon");
 
+#[cfg(any(unix, windows))]
+#[path = "desktop_bridge/video.rs"]
+mod video;
+
 // Hand-authored synthetic responses authorized by 0B.1 solely for testing
 // the driver protocol. These bytes and display details are not real Mac fixtures.
 #[derive(Default)]
@@ -109,11 +113,7 @@ async fn event(host: &mut Host) -> io::Result<Event> {
         .ok_or_else(|| io::Error::other("daemon exited before expected event"))
 }
 
-async fn exercise(
-    host: &mut Host,
-    agent_path: &Path,
-    key: &OsStr,
-) -> io::Result<(SyntheticDesktop, Vec<Value>)> {
+async fn pair(host: &mut Host, agent_path: &Path, key: &OsStr) -> io::Result<Value> {
     let mut listening = None;
     let mut device = None;
     let invite = timeout(LIMIT, async {
@@ -140,15 +140,12 @@ async fn exercise(
         &format!("{}\n", invite.expose()),
     )
     .await?;
-    let [pair] = pair.as_slice() else {
-        return Err(io::Error::other("expected a single pairing result"));
-    };
+    let [pair]: [Value; 1] = pair
+        .try_into()
+        .map_err(|_| io::Error::other("expected a single pairing result"))?;
     let address = pair["address"]
         .as_str()
         .ok_or_else(|| io::Error::other("missing paired address"))?;
-    let host_id = pair["host_id"]
-        .as_str()
-        .ok_or_else(|| io::Error::other("missing paired host id"))?;
     if pair["status"] != "paired"
         || device.is_none()
         || pair["device_id"].as_str() != device.as_deref()
@@ -164,6 +161,19 @@ async fn exercise(
         Ok::<_, io::Error>(())
     })
     .await??;
+    Ok(pair)
+}
+
+async fn exercise(
+    host: &mut Host,
+    agent_path: &Path,
+    key: &OsStr,
+) -> io::Result<(SyntheticDesktop, Vec<Value>)> {
+    let pair = pair(host, agent_path, key).await?;
+    let address = pair["address"].as_str().expect("validated pair address");
+    let host_id = pair["host_id"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing paired host id"))?;
     let args = [
         "remote-stream".as_ref(),
         key,
