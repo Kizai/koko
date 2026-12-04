@@ -42,6 +42,21 @@ class ReviewRegressionTests(unittest.TestCase):
             verify_exchanges({b"1": {"action": "displays"}}, {b"1": {"status": "displays"}},
                              [({"action": "screenshot"}, "frame")])
 
+    def test_audio_volume_exchange_requires_level_and_muted(self):
+        # Synthetic inputs exercise archive validation only.
+        request = {"action": "audio_volume"}
+        expected = [(request, "audio_volume")]
+        for level in (0, 100):
+            verify_exchanges({1: request},
+                             {1: dict(status="audio_volume", level=level, muted=False)},
+                             expected)
+        for payload in ({}, {"level": 50}, {"muted": True},
+                        {"level": True, "muted": False}, {"level": 101, "muted": False},
+                        {"level": 50, "muted": 0}):
+            with self.subTest(payload=payload), self.assertRaises(CaptureError):
+                verify_exchanges({1: request}, {1: dict(status="audio_volume", **payload)},
+                                 expected)
+
     def test_stale_approval_cannot_satisfy_new_instance(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as tmp:
