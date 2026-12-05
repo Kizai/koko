@@ -609,6 +609,10 @@ final class LocalConnection: ObservableObject {
     private var videoRetryAfter = ContinuousClock.now
     private var lastVideoFrameAt: ContinuousClock.Instant?
     private(set) var supportsVideo = false
+    private var audioReceiver: RemoteAudioReceiver?
+    private var audioHostID: String?
+    private var audioTask: Task<Void, Never>?
+    private var audioRetryAfter = ContinuousClock.now
 
     var displayedSize: CGSize? { remoteVideoSize ?? remoteFrame?.size }
     private var pointerChannel: RemoteChannel?
@@ -1531,6 +1535,7 @@ final class LocalConnection: ObservableObject {
             guard let selectedDisplay else { return false }
             let adaptive = UserDefaults.standard.object(forKey: "adaptiveStreaming") as? Bool ?? true
             if supportsVideo {
+                syncAudio(session)
                 let constrained = adaptive && videoLatency.constrained
                 let edge = frameResolution == .automatic
                     ? (constrained ? 1600 : max(2560, min(4096, (viewportEdge / 128) * 128)))
@@ -1541,7 +1546,8 @@ final class LocalConnection: ObservableObject {
                     edge: edge,
                     quality: quality,
                     fps: targetFPS,
-                    audio: isRemoteAudioEnabled,
+                    // Sound has its own helper and connection; see `syncAudio`.
+                    audio: false,
                     hevc: VideoCapabilities.supportsHEVC,
                     chroma444: VideoCapabilities.supportsHEVC444,
                     feedback: true
@@ -1741,6 +1747,39 @@ final class LocalConnection: ObservableObject {
         if failure == "display_unavailable" || failure == "capture_failed" {
             displayRefresh = .distantPast
         }
+    }
+
+    /// Keeps the sound helper running while sound is wanted, apart from video restarts.
+    private func syncAudio(_ session: PairedHost) {
+        guard isRemoteAudioEnabled, audioReceiver == nil || audioHostID == session.hostID else {
+            if audioReceiver != nil { stopAudio() }
+            return
+        }
+        guard audioTask == nil, ContinuousClock.now >= audioRetryAfter else { return }
+        do {
+            let receiver = try RemoteAudioReceiver(
+                keyPath: keyPath(for: .controller), host: session, player: videoSurface.audioPlayer
+            )
+            audioReceiver = receiver
+            audioHostID = session.hostID
+            audioTask = Task {
+                let failure = await receiver.run()
+                guard audioReceiver === receiver else { return }
+                audioReceiver = nil
+                audioTask = nil
+                audioRetryAfter = .now.advanced(by: failure == "audio_busy" ? .milliseconds(300) : .seconds(1))
+            }
+        } catch {
+            audioRetryAfter = .now.advanced(by: .seconds(2))
+        }
+    }
+
+    private func stopAudio() {
+        audioTask?.cancel()
+        audioTask = nil
+        audioReceiver?.close()
+        audioReceiver = nil
+        videoSurface.audioPlayer.stop()
     }
 
     private func syncHostAudioVolume(_ session: PairedHost) async {
@@ -2136,6 +2175,7 @@ final class LocalConnection: ObservableObject {
         remoteVideoSize = nil
         videoSurface.clear()
         stopVideo()
+        stopAudio()
         videoSettings = nil
         videoLatency = StreamLatency()
         supportsClipboardStream = false

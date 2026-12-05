@@ -10,7 +10,10 @@ use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use iroh::{Endpoint, EndpointAddr, SecretKey, endpoint::presets};
+use iroh::{
+    Endpoint, EndpointAddr, SecretKey,
+    endpoint::{QuicTransportConfig, presets},
+};
 use koko_proto::{ALPN, CONTROL_HELLO, CONTROL_READY, PAIR_ALPN, REMOTE_ALPN};
 use tempfile::NamedTempFile;
 
@@ -57,6 +60,7 @@ pub fn load_or_create_identity(path: &Path) -> io::Result<SecretKey> {
 pub async fn bind_host(key: SecretKey, address: SocketAddr) -> Result<Endpoint, Box<dyn Error>> {
     let endpoint = Endpoint::builder(presets::Minimal)
         .secret_key(key)
+        .transport_config(host_transport())
         .clear_ip_transports()
         .bind_addr(address)?
         .alpns(vec![
@@ -67,6 +71,16 @@ pub async fn bind_host(key: SecretKey, address: SocketAddr) -> Result<Endpoint, 
         .bind()
         .await?;
     Ok(endpoint)
+}
+
+/// Outgoing datagrams carry live sound only. A congested link drops the oldest queued audio
+/// instead of building seconds of delay; the default allows a megabyte to wait.
+pub const HOST_DATAGRAM_QUEUE: usize = 8 * 1024;
+
+fn host_transport() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .datagram_send_buffer_size(HOST_DATAGRAM_QUEUE)
+        .build()
 }
 
 /// Binds the requested port, or steps forward / falls back to an OS-assigned port if already in use.

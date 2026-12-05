@@ -21,7 +21,9 @@ impl RemoteClient {
             .transport_config(
                 QuicTransportConfig::builder()
                     .keep_alive_interval(Duration::from_secs(2))
-                    .max_idle_timeout(Some(Duration::from_secs(8).try_into()?))
+                    // Rides out Wi-Fi roaming and mobile hand-offs instead of dropping the
+                    // session; a host that ends the session still closes it at once.
+                    .max_idle_timeout(Some(Duration::from_secs(20).try_into()?))
                     .build(),
             )
             .bind()

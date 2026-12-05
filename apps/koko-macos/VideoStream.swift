@@ -51,15 +51,18 @@ struct VideoSettings: Equatable {
     var feedback = false
 }
 
-// Separate entry and recovery thresholds keep a borderline link from restarting the encoder every second.
+// Separate entry and recovery thresholds keep a borderline link from restarting the encoder every
+// second. Each change restarts the stream, so a fluctuating link must stay calm for a while
+// (one sample a second) before the larger picture comes back.
 struct StreamLatency {
     private(set) var constrained = false
     private var consecutive = 0
+    static let recoverySamples = 20
 
     mutating func observe(_ milliseconds: Int) {
         let shouldChange = constrained ? milliseconds < 85 : milliseconds >= 150
         consecutive = shouldChange ? consecutive + 1 : 0
-        if consecutive >= (constrained ? 5 : 3) {
+        if consecutive >= (constrained ? Self.recoverySamples : 3) {
             constrained.toggle()
             consecutive = 0
         }
@@ -888,7 +891,7 @@ final class VideoReceiver {
         }
     }
 
-    private nonisolated static func read(_ length: Int, from file: FileHandle) throws -> Data? {
+    nonisolated static func read(_ length: Int, from file: FileHandle) throws -> Data? {
         var buffer = Data()
         buffer.reserveCapacity(length)
         while buffer.count < length {
@@ -899,5 +902,59 @@ final class VideoReceiver {
             buffer.append(chunk)
         }
         return buffer
+    }
+}
+
+/// Receives the host's sound through its own helper and QUIC connection, like the Windows
+/// controller: unreliable datagrams with the previous packet repeated on lossy paths, and ACKs
+/// that let the host lower the bitrate. Video restarts and congestion never hold sound back.
+final class RemoteAudioReceiver: @unchecked Sendable {
+    private let process = Process()
+    private let input = Pipe()
+    private let output = Pipe()
+    private let player: LiveAudioPlayer
+
+    init(keyPath: String, host: PairedHost, player: LiveAudioPlayer) throws {
+        self.player = player
+        process.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/koko-agent")
+        process.arguments = ["remote-audio", keyPath, host.hostID, host.address]
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+    }
+
+    /// Plays records until the helper exits, then returns the host's error code if it sent one.
+    func run() async -> String {
+        let file = output.fileHandleForReading
+        let player = self.player
+        return await withCheckedContinuation { continuation in
+            DispatchQueue(label: "KoKo.audio.receive", qos: .userInteractive).async {
+                var failure = "audio_failed"
+                do {
+                    while let prefix = try VideoReceiver.read(4, from: file) {
+                        let count = prefix.uint32(at: 0)
+                        guard (1...65_536).contains(count), let data = try VideoReceiver.read(count, from: file) else { break }
+                        let payload = data.subdata(in: 1..<data.count)
+                        switch VideoRecord(rawValue: data[0]) {
+                        case .audioFormat: player.setFormat(payload)
+                        case .audioFrame: player.enqueue(payload)
+                        case .error: failure = String(decoding: payload, as: UTF8.self)
+                        default: continue
+                        }
+                    }
+                } catch {}
+                continuation.resume(returning: failure)
+            }
+        }
+    }
+
+    /// Closing stdin lets the helper close its connection, so the host frees the audio slot at once.
+    func close() {
+        try? input.fileHandleForWriting.close()
+        let process = self.process
+        DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) {
+            if process.isRunning { process.terminate() }
+        }
     }
 }

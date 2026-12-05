@@ -60,6 +60,8 @@ flowchart LR
 - **在线探测**：`koko-agent reach <主机公钥>/<IP:端口,...> ...` 用一次性密钥对每台设备的已知地址发起控制通道（`ALPN`）的 QUIC 握手，3 秒内完成握手的输出其公钥。握手即证明对方持有该主机密钥；被控端因密钥未授权立即关闭连接，探测不获得任何权限。控制端用它判断 mDNS 到不了的组网设备是否在线。
 - **局域网申请**：`koko://request/v1/<主机公钥>/<IPv4:端口,...>`，由 `koko-agent discover` 的 `request` 字段给出，需要被控端确认。
 
+控制端连接每 2 秒发送一次保活，20 秒无任何数据才判定断开，可撑过 Wi-Fi 漫游和移动网络切换；被控端结束会话仍会立即关闭连接。
+
 mDNS 服务类型为 `_koko-pair._udp.local.`。TXT 记录包含主机公钥 `id`、系统类型 `os` 和可选的设备名 `name`（最长 54 个字符）。
 
 验证码从不在网络上传输。控制端发送 `proof = blake3_keyed(derive_key("koko/pair-proof/1", 验证码), 主机公钥 ‖ 控制端公钥)` 的十六进制值，主机用自己的公钥和 QUIC 握手确认的控制端公钥重新计算并比对。冒充主机的设备只能拿到绑定它自己公钥的证明，无法拿去连接真正的主机。
@@ -111,7 +113,7 @@ Agent 的输入由 daemon 的仲裁器（`crates/koko-daemon/src/arbiter.rs`）�
 | `displays` | 无 | `displays`，含 `host_name`、显示器列表、`video`、`clipboard`、`clipboard_stream` 能力标记和控制权状态 `control` |
 | `capture` | `display`、`edge`（320–4096）、`quality`（20–95），可选 `format`（`jpeg` 或 `png`）和 `cursor` | `image`，Base64 图像，以及 `width`、`height` 和 `format` |
 | `video` | `display`、`edge`、`quality`、`fps`（30、60、90、120、144、165 或 240），可选 `audio`、`hevc`、`chroma444` 和 `feedback` | 二进制视频记录流；`feedback` 为真时请求头以换行结束，控制端在同一条流上回写反馈记录 |
-| `audio` | 无 | 二进制音频记录流（与 `video` 共享同一条 QUIC 连接上的独立双向流，避免关键帧队头阻塞音频） |
+| `audio` | 可选 `timestamps`、`feedback`、`datagrams` | 二进制音频记录流。新版 Mac 与 Windows 控制端由 `koko-agent remote-audio` 在独立 QUIC 连接上请求；旧版 Mac 控制端在视频连接上另开一条双向流 |
 | `pointer` | `display`、1–32 个 `events`，可选 `source_os` | `ok` |
 | `clipboard_pull` | `transfer`（UUID） | 被控端按下 ⌘C 后，流上先发一条清单记录（文字，或文件与文件夹的相对路径和大小），再按清单顺序连续发送全部文件字节；出错时发错误记录 |
 | `outbox_wait` | 无 | 最多等待 25 秒，返回被控端待发送的文件批次 `outbox`（`offers` 含批次 ID 和顶层名称）；有新批次时立即返回，超时返回空列表 |
@@ -170,11 +172,13 @@ foreach ($direction in 'In', 'Out', 'InOut') {
 
 当前 macOS 音频为 48,000 Hz 双声道，优先 AAC-ELD（`formatID=0x61616365`，FourCC `aace`，480 采样/包，即 10 ms），失败回退 AAC-LC（`0x61616320`，FourCC `aac `，1024 采样/包，约 21.33 ms）。发送端首次取得非空 cookie 时发送一次类型 5，排在该次编码产生的类型 6 之前。取得 cookie 后才开始发送类型 6。解码器跳过类型 6 的四字节序号，把余下字节作为一个压缩包解码。
 
-Windows 使用独立连接请求 `audio`，可选字段 `timestamps`、`feedback`、`datagrams` 默认关闭。发送端通过类型 10 的 `audioFeedback: true` 开启累计确认，确认记录沿用类型 1 的四字节序号。发送端根据在途包数与确认延迟调整 AAC 码率。旧端继续使用可靠流。
+Windows 与新版 Mac 控制端使用独立连接请求 `audio`（`koko-agent remote-audio`），可选字段 `timestamps`、`feedback`、`datagrams` 默认关闭。发送端通过类型 10 的 `audioFeedback: true` 开启累计确认，确认记录沿用类型 1 的四字节序号。旧端继续使用可靠流。
+
+被控端的 `AudioFlow` 按确认延迟调整 AAC-ELD 码率（64、80、96、128、192 kbps，起始 96 kbps；AAC-ELD 双声道不能低于 64 kbps）。确认延迟比最快一次高出 45 ms，或有声音超过「最快往返 + 250 ms」（0.3–0.8 秒）仍未确认，记为拥塞，每半秒最多降一档；六秒无拥塞升一档。确认走可靠流，弱网下会排在一个丢失的包后面整批迟到，因此迟到的确认只降码率，不在采集端丢声音；超时未确认的包按丢失处理并移出在途表。只有 1.5 秒完全收不到确认时，才判定链路中断，改为每 120 ms 发一包试探，确认恢复后立即恢复发送。被控端 QUIC 的数据报发送队列限制为 8 KiB（默认 1 MiB），拥塞时丢最旧的声音，不会排出几秒的延迟。
 
 协商数据报后，格式和错误仍走可靠流。音频数据报以 ASCII `KA1` 和四字节大端格式代数开头，第一份格式代数为 1。随后是按播放顺序排列的一到两个 AAC 单元，每个单元依次含大端序号（u32）、采集时间（i64，微秒，未知为 −1）、长度（u16）和原始 AAC 数据。按路径条件与 MTU 附带上一单元。超过 MTU 的单元通过本次订阅可靠流的类型 12 发送，接收端统一按格式代数和序号去重。Windows 辅助进程将接收结果还原为现有格式、时钟和 AAC 记录。
 
-`remote-video` 的 `audio:true` 让辅助进程额外打开独立 `audio` 请求；主机视频采集本身仍禁用音频。音频请求不携带显示器 ID，macOS 为 ScreenCaptureKit 过滤器选择主屏或首个可用屏。辅助进程把两个流的完整记录合并到 stdout，音频记录优先写出，不按跨流时间戳重排；音频流类型 3 错误只结束音频读取，不混入 stdout。当前视频发送类型 2 或 9，不能以缺少类型 7 判断采集失败。实机样例的采集与校验见[协议样例采集](./protocol-capture.md)，本轮尚未生成样例文件。
+旧版 Mac 控制端在 `remote-video` 中设 `audio:true`，让辅助进程在视频连接上额外打开 `audio` 请求；新版 Mac 控制端的视频请求不再带声音。主机视频采集本身仍禁用音频。音频请求不携带显示器 ID，macOS 为 ScreenCaptureKit 过滤器选择主屏或首个可用屏。辅助进程把两个流的完整记录合并到 stdout，音频记录优先写出，不按跨流时间戳重排；音频流类型 3 错误只结束音频读取，不混入 stdout。当前视频发送类型 2 或 9，不能以缺少类型 7 判断采集失败。实机样例的采集与校验见[协议样例采集](./protocol-capture.md)，本轮尚未生成样例文件。
 
 ### 视频反馈与流控
 
@@ -195,7 +199,7 @@ Windows 使用独立连接请求 `audio`，可选字段 `timestamps`、`feedback
 
 控制端收到 `sequencedFrame` 后总是回确认。显示层排不下时跳过该帧并请求关键帧，之后的非关键帧一律跳过，直到关键帧到达，避免花屏。
 
-被控端 `Koko.app` 以所选帧率启动 ScreenCaptureKit。ScreenCaptureKit 会丢弃早于 `minimumFrameInterval` 到达的帧，若恰好设为目标帧间隔，显示器的时间抖动会让 60 FPS 只剩约 50 FPS；因此采集间隔设为目标的一半、`queueDepth` 为 5，再由应用按目标帧间隔的 75% 过滤，既不丢帧，也能把高刷新率屏幕降到目标帧率。视频用 VideoToolbox 实时硬件编码（Apple Silicon 优先协商 `HEVC Main 4:4:4 FullRange` + sRGB/Rec.709，自动回退 `HEVC Main 4:2:0 FullRange` 或 `H.264 High FullRange`，关闭帧重排，最长两秒一个关键帧，带反馈时十秒）；音频切分为精确 480 采样（10ms）送入 `AAC-ELD` 编码。视频与音频分别写入 daemon 在 0700 临时目录创建的两个 Unix socket（`v` 与 `a`），并由同一条 QUIC 连接上的两条独立双向流并发转发，避免大体积关键帧队头阻塞音频包。控制端在专用队列上用 VideoToolbox（`VTDecompressionSession`，优先硬件解码）逐帧解码出 IOSurface 像素缓冲，经 `CVMetalTextureCache` 零拷贝映射为 Metal 纹理，由着色器按 Rec.709（或 601）与全范围（或视频范围）转换为 sRGB，等比绘制到 `CAMetalLayer` 并立即呈现，不经过显示层自己的时钟和队列。每一帧都解码以保持预测链；显示器还在处理上一次绘制时，新帧只替换待画内容，最多两次绘制在途，因此在 60、120 或 165 Hz 屏幕上都跟随最新一帧。解码失败（缺少参考帧、睡眠后会话失效）时请求关键帧，而不是重启视频流。并用独立的低延迟 `AVAudioEngine` 播放声音。控制端在读取辅助进程输出的线程上直接解码音频，播放与积压管理在独立串行队列完成，不经过主线程；待播音频超过 80 ms 时丢弃最旧的包并重建解码器，网络抖动只表现为短暂空隙，不会累积成持续延迟或破音。控制端同时按 `path` 记录中的 RTT 自适应调整自动分辨率和画质；码率与帧率的实时调整见[视频反馈与流控](#视频反馈与流控)。
+被控端 `Koko.app` 以所选帧率启动 ScreenCaptureKit。ScreenCaptureKit 会丢弃早于 `minimumFrameInterval` 到达的帧，若恰好设为目标帧间隔，显示器的时间抖动会让 60 FPS 只剩约 50 FPS；因此采集间隔设为目标的一半、`queueDepth` 为 5，再由应用按目标帧间隔的 75% 过滤，既不丢帧，也能把高刷新率屏幕降到目标帧率。视频用 VideoToolbox 实时硬件编码（Apple Silicon 优先协商 `HEVC Main 4:4:4 FullRange` + sRGB/Rec.709，自动回退 `HEVC Main 4:2:0 FullRange` 或 `H.264 High FullRange`，关闭帧重排，最长两秒一个关键帧，带反馈时十秒）；音频切分为精确 480 采样（10ms）送入 `AAC-ELD` 编码。视频与音频分别写入 daemon 在 0700 临时目录创建的两个 Unix socket（`v` 与 `a`），并由同一条 QUIC 连接上的两条独立双向流并发转发，避免大体积关键帧队头阻塞音频包。控制端在专用队列上用 VideoToolbox（`VTDecompressionSession`，优先硬件解码）逐帧解码出 IOSurface 像素缓冲，经 `CVMetalTextureCache` 零拷贝映射为 Metal 纹理，由着色器按 Rec.709（或 601）与全范围（或视频范围）转换为 sRGB，等比绘制到 `CAMetalLayer` 并立即呈现，不经过显示层自己的时钟和队列。每一帧都解码以保持预测链；显示器还在处理上一次绘制时，新帧只替换待画内容，最多两次绘制在途，因此在 60、120 或 165 Hz 屏幕上都跟随最新一帧。解码失败（缺少参考帧、睡眠后会话失效）时请求关键帧，而不是重启视频流。声音由独立的 `koko-agent remote-audio` 辅助进程和 QUIC 连接接收，视频重启、切换显示器或视频拥塞都不会打断声音；声音开关只启停这个辅助进程，不重启视频。控制端用独立的低延迟 `AVAudioEngine` 播放，解码与播放都在独立串行队列完成，不经过主线程。每个包都按顺序解码，保持解码器状态连续；自适应抖动缓冲从 30 ms 开始播放，网络把缓冲耗空一次就暂停、再加深 20 ms（最深 160 ms），六秒播放平稳后变浅 10 ms。超出「目标深度 + 至少 30 ms」的包直接丢弃，断网恢复后的突发数据不会累积成持续延迟。缺 1–3 个包时用上一包的渐弱副本补齐，任何断续之后的第一包从静音淡入，避免爆音。控制端同时按 `path` 记录中的 RTT 自适应调整自动分辨率和画质：RTT 连续 3 秒 ≥ 150 ms 才降档，连续 20 秒 < 85 ms 才恢复，避免波动的网络反复重启视频流；码率与帧率的实时调整见[视频反馈与流控](#视频反馈与流控)。
 
 ### 应用与辅助进程的接口
 

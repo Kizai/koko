@@ -72,6 +72,14 @@ struct DesktopRegression {
         guard !latency.constrained else { throw Failure("单次延迟波动不应切换画质") }
         latency.observe(151)
         guard latency.constrained else { throw Failure("持续高延迟时应降低自动画质") }
+        // A fluctuating link must not restart the stream each time the RTT dips.
+        for sample in [60, 70, 60, 200, 60, 60, 60, 60, 60, 60, 300] { latency.observe(sample) }
+        guard latency.constrained else { throw Failure("延迟波动时不应反复切换画质") }
+        for _ in 1..<StreamLatency.recoverySamples { latency.observe(40) }
+        guard latency.constrained else { throw Failure("网络刚恢复时不应立即提高画质") }
+        latency.observe(40)
+        guard !latency.constrained else { throw Failure("网络持续稳定后应恢复画质") }
+        for _ in 0..<3 { latency.observe(200) }
         guard LocalConnection.isSessionRevoked("Error: peer not authorized"),
               !LocalConnection.isSessionRevoked("capture_failed")
         else { throw Failure("会话撤销错误识别不正确") }
@@ -110,7 +118,8 @@ struct DesktopRegression {
         else { throw Failure("120 Hz 屏幕应按目标帧率降到 60 fps") }
         guard FramePacer.captureInterval(fps: 60) < CMTime(value: 1, timescale: 60)
         else { throw Failure("采集间隔应短于目标帧间隔，避免系统丢帧") }
-        for sample in [70, 95, 72, 72, 72, 72] { latency.observe(sample) }
+        for sample in [70, 95] { latency.observe(sample) }
+        for _ in 1..<StreamLatency.recoverySamples { latency.observe(72) }
         guard latency.constrained else { throw Failure("网络恢复前应维持低带宽档位") }
         latency.observe(72)
         guard !latency.constrained else { throw Failure("延迟持续恢复后应回到正常画质") }
@@ -335,8 +344,8 @@ struct DesktopRegression {
         for n in 0..<300 {
             if flow.admit(UInt32(n), duration: 0.01, now: Double(n) * 0.01) { lastSent = UInt32(n) }
         }
-        guard flow.bitrate == 48_000, lastSent > 250 else {
-            throw Failure("声音未确认时应限制积压并降低码率")
+        guard flow.bitrate == 64_000, lastSent > 250 else {
+            throw Failure("声音长时间未确认时应限制积压并降低码率")
         }
         flow.acknowledge(lastSent, now: 3)
         for n in 301..<2400 {
@@ -347,6 +356,46 @@ struct DesktopRegression {
             flow.acknowledge(UInt32(n), now: now + 0.02)
         }
         guard flow.bitrate == 128_000 else { throw Failure("网络稳定后应恢复声音质量") }
+
+        // Weak link: ACKs stall for up to a second behind a lost packet and then arrive in a
+        // burst. Sound must keep flowing at a lower bitrate instead of being cut at the source.
+        var weak = AudioFlow()
+        var dropped = 0
+        var answered: [(at: Double, sequence: UInt32)] = []
+        for n in 0..<3000 {
+            let now = Double(n) * 0.01
+            while let first = answered.first, first.at <= now {
+                weak.acknowledge(first.sequence, now: first.at)
+                answered.removeFirst()
+            }
+            if !weak.admit(UInt32(n), duration: 0.01, now: now) { dropped += 1 }
+            // Every 3 s the ACK path stalls for 1 s; otherwise ACKs return after 80 ms.
+            let stalled = n % 300 >= 200
+            if n % 2 == 0 { answered.append((stalled ? Double(n / 300 * 300 + 300) * 0.01 : now + 0.08, UInt32(n))) }
+        }
+        guard dropped == 0 else { throw Failure("确认包延迟时被控端不应停发声音：丢弃 \(dropped) 包") }
+        guard weak.bitrate < 128_000 else { throw Failure("确认包持续延迟时应降低声音码率") }
+
+        // Playout depth: steady arrivals stay shallow, a starving link deepens the buffer, a
+        // burst after a stall is capped, and calm returns the delay.
+        var jitter = AudioJitterBuffer()
+        var clock = 0.0
+        for _ in 0..<AudioJitterBuffer.minTarget { _ = jitter.arrive(now: clock) }
+        guard jitter.playing, jitter.target == AudioJitterBuffer.minTarget else { throw Failure("声音缓冲应在 30 ms 内开始播放") }
+        while jitter.queued > 0 { clock += 0.01; _ = jitter.played(now: clock) }
+        guard !jitter.playing, jitter.underruns == 1, jitter.target > AudioJitterBuffer.minTarget else {
+            throw Failure("声音断流后应暂停并加深缓冲")
+        }
+        var scheduled = 0
+        for _ in 0..<50 where jitter.arrive(now: clock).schedule { scheduled += 1 }
+        guard scheduled == jitter.limit, jitter.limit * 10 <= 250 else { throw Failure("弱网恢复后的突发声音应被截断，避免延迟累积") }
+        let deep = jitter.target
+        for _ in 0..<2000 {
+            clock += 0.01
+            _ = jitter.played(now: clock)
+            _ = jitter.arrive(now: clock)
+        }
+        guard jitter.target < deep, jitter.underruns == 1 else { throw Failure("网络稳定后声音缓冲应逐步变浅") }
         let encoder = try LowDelayAACEncoder()
         guard let decoder = LowDelayAACDecoder() else { throw Failure("无法初始化音频解码器") }
         var packets: [Data] = []
@@ -374,6 +423,19 @@ struct DesktopRegression {
         let expectedPackets = (500 * 960) / encoder.framesPerPacket
         guard packets.count == expectedPackets else {
             throw Failure("音频包数量不连续：期望 \(expectedPackets)，实际 \(packets.count)")
+        }
+        // A short gap is covered by a fading copy of the last sound; playback resumes faded in.
+        if let probe = LowDelayAACDecoder(), probe.configure(header: header), let last = probe.decode(frame: packets[100]) {
+            let first = LiveAudioPlayer.conceal(last, step: 0, of: 2)
+            let second = LiveAudioPlayer.conceal(last, step: 1, of: 2)
+            guard let first, let second, let a = first.floatChannelData, let b = second.floatChannelData,
+                  let source = last.floatChannelData else { throw Failure("丢包补偿未生成音频") }
+            let end = Int(last.frameLength) - 1
+            guard abs(a[0][0] - source[0][0]) < 0.0001, abs(b[0][end]) < 0.0001 else {
+                throw Failure("丢包补偿应从原音量渐弱到静音")
+            }
+            LiveAudioPlayer.fadeIn(last)
+            guard last.floatChannelData?[0][0] == 0 else { throw Failure("断续后的声音应淡入") }
         }
         var decodedSamples = 0
         for packet in packets {

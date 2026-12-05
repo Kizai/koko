@@ -368,10 +368,63 @@ final class LowDelayAACDecoder {
     }
 }
 
-/// Plays remote audio on its own serial queue, away from the main thread. Packets that pile up
-/// past a short buffer are dropped from the oldest side and the decoder is rebuilt, so a burst
-/// costs a brief gap instead of permanent delay; a packet is never silently skipped while the
-/// decoder keeps running on state that no longer matches what is playing.
+/// Playout depth for 10 ms network sound packets. It starts shallow for low delay, deepens a
+/// little each time the network leaves it empty, and slowly shallows again once arrivals are
+/// steady. Packets beyond the depth plus a margin are dropped so a burst after a stall never
+/// turns into lasting delay.
+struct AudioJitterBuffer {
+    static let minTarget = 3
+    static let maxTarget = 16
+    /// Steady playback this long lets the buffer give back one packet of delay.
+    static let calmPeriod = 6.0
+    private(set) var target = minTarget
+    private(set) var queued = 0
+    private(set) var playing = false
+    private(set) var underruns = 0
+    private var calmSince = 0.0
+
+    var limit: Int { target + max(3, target / 2) }
+
+    /// A packet is ready. Returns whether to schedule it, and whether playback should start.
+    mutating func arrive(now: Double) -> (schedule: Bool, start: Bool) {
+        if queued >= limit { return (false, false) }
+        queued += 1
+        if !playing {
+            guard queued >= target else { return (true, false) }
+            playing = true
+            calmSince = now
+            return (true, true)
+        }
+        if now - calmSince >= Self.calmPeriod {
+            target = max(Self.minTarget, target - 1)
+            calmSince = now
+        }
+        return (true, false)
+    }
+
+    /// A scheduled packet finished playing. Returns true when the queue ran dry, so playback
+    /// pauses and refills to a deeper target instead of stuttering packet by packet.
+    mutating func played(now: Double) -> Bool {
+        queued = max(0, queued - 1)
+        guard playing, queued == 0 else { return false }
+        playing = false
+        underruns += 1
+        target = min(Self.maxTarget, target + 2)
+        calmSince = now
+        return true
+    }
+
+    /// Discards what was queued but keeps the learned depth.
+    mutating func restart() {
+        queued = 0
+        playing = false
+    }
+}
+
+/// Plays remote audio on its own serial queue, away from the main thread. The decoder sees
+/// every packet in order so its state stays continuous; the jitter buffer decides which decoded
+/// packets are played. Up to three missing packets are covered by a fading copy of the last
+/// sound, and any discontinuity fades back in instead of clicking.
 final class LiveAudioPlayer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "KoKo.audio.play", qos: .userInteractive)
     private let engine = AVAudioEngine()
@@ -380,14 +433,12 @@ final class LiveAudioPlayer: @unchecked Sendable {
     // Only touched on `queue`.
     private var decoder: LowDelayAACDecoder?
     private var formatHeader: Data?
-    private var queued = 0
+    private var buffer = AudioJitterBuffer()
     private var generation = 0
-    private var started = false
     private var muted = false
-    /// At most 80 ms of audio waits for playback, in 10 ms AAC-ELD packets.
-    private let maxQueued = 8
-    /// Playback starts once this much audio is buffered, absorbing network jitter.
-    private let startQueued = 3
+    private var lastSequence: UInt32?
+    private var lastSound: AVAudioPCMBuffer?
+    private var fadeIn = true
 
     init() {
         guard let pcmFormat else { return }
@@ -409,15 +460,23 @@ final class LiveAudioPlayer: @unchecked Sendable {
         }
     }
 
+    /// `frame` is a big-endian sequence number followed by one AAC access unit.
     func enqueue(_ frame: Data) {
         queue.async { [self] in
-            guard decoder != nil else { return }
-            if queued >= maxQueued {
-                // Drop what is already late rather than the newest packet, then rebuild the
-                // converter so the packets that follow decode from a clean state.
-                reset()
+            guard let decoder, frame.count > 4 else { return }
+            let sequence = frame.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self)) }
+            var missing: UInt32 = 0
+            if let lastSequence {
+                let distance = sequence &- lastSequence
+                // A repeat or a packet older than one already played.
+                if distance == 0 || distance >= 1 << 31 { return }
+                missing = distance - 1
             }
-            guard let decoder, let pcm = decoder.decode(frame: frame) else { return }
+            lastSequence = sequence
+            guard let pcm = decoder.decode(frame: frame) else {
+                fadeIn = true
+                return
+            }
             if !engine.isRunning {
                 do {
                     try engine.start()
@@ -426,30 +485,51 @@ final class LiveAudioPlayer: @unchecked Sendable {
                     return
                 }
             }
-            queued += 1
-            let generation = self.generation
-            node.scheduleBuffer(pcm) { [weak self] in
-                guard let self else { return }
-                queue.async { [self] in
-                    guard generation == self.generation else { return }
-                    queued = max(0, queued - 1)
+            let now = ProcessInfo.processInfo.systemUptime
+            if missing > 0 {
+                if missing <= 3, buffer.playing, let lastSound {
+                    for step in 0..<Int(missing) {
+                        if let cover = Self.conceal(lastSound, step: step, of: Int(missing)) {
+                            _ = schedule(cover, now: now)
+                        }
+                    }
                 }
+                fadeIn = true
             }
-            if !started, queued >= startQueued {
-                node.play()
-                started = true
-            } else if started, !node.isPlaying {
-                node.play()
+            if fadeIn {
+                Self.fadeIn(pcm)
+                fadeIn = false
             }
+            if !schedule(pcm, now: now) { fadeIn = true }
+            lastSound = pcm
         }
     }
 
     func stop() {
         queue.async { [self] in
             reset()
+            buffer = AudioJitterBuffer()
             decoder = nil
             formatHeader = nil
         }
+    }
+
+    private func schedule(_ pcm: AVAudioPCMBuffer, now: Double) -> Bool {
+        let step = buffer.arrive(now: now)
+        guard step.schedule else { return false }
+        let generation = self.generation
+        node.scheduleBuffer(pcm, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            guard let self else { return }
+            queue.async { [self] in
+                guard generation == self.generation else { return }
+                if buffer.played(now: ProcessInfo.processInfo.systemUptime) {
+                    node.pause()
+                    fadeIn = true
+                }
+            }
+        }
+        if step.start { node.play() }
+        return true
     }
 
     /// Discards scheduled audio and starts the decoder over. Older buffers' completion handlers
@@ -457,8 +537,10 @@ final class LiveAudioPlayer: @unchecked Sendable {
     private func reset() {
         generation += 1
         node.stop()
-        queued = 0
-        started = false
+        buffer.restart()
+        lastSequence = nil
+        lastSound = nil
+        fadeIn = true
         if let formatHeader {
             decoder = LowDelayAACDecoder()
             if decoder?.configure(header: formatHeader) != true {
@@ -472,6 +554,34 @@ final class LiveAudioPlayer: @unchecked Sendable {
     private func applyVolume() {
         if engine.isRunning {
             engine.mainMixerNode.outputVolume = muted ? 0 : 1
+        }
+    }
+
+    /// Part `step` of a gap `count` packets long: the last sound again, fading so the whole gap
+    /// goes from full level to silence.
+    static func conceal(_ sound: AVAudioPCMBuffer, step: Int, of count: Int) -> AVAudioPCMBuffer? {
+        guard let source = sound.floatChannelData,
+              let copy = AVAudioPCMBuffer(pcmFormat: sound.format, frameCapacity: sound.frameLength),
+              let target = copy.floatChannelData else { return nil }
+        let frames = Int(sound.frameLength)
+        copy.frameLength = sound.frameLength
+        let start = 1 - Float(step) / Float(count)
+        let end = 1 - Float(step + 1) / Float(count)
+        for channel in 0..<Int(sound.format.channelCount) {
+            for i in 0..<frames {
+                let gain = start + (end - start) * Float(i) / Float(max(1, frames - 1))
+                target[channel][i] = source[channel][i] * gain
+            }
+        }
+        return copy
+    }
+
+    /// Ramps the first 2 ms up from silence.
+    static func fadeIn(_ sound: AVAudioPCMBuffer) {
+        guard let data = sound.floatChannelData else { return }
+        let frames = min(Int(sound.frameLength), 96)
+        for channel in 0..<Int(sound.format.channelCount) {
+            for i in 0..<frames { data[channel][i] *= Float(i) / Float(frames) }
         }
     }
 }
@@ -495,8 +605,10 @@ private final class AudioOnlyOutput: NSObject, SCStreamOutput, SCStreamDelegate,
     }
 }
 
-/// Cumulative ACKs measure the age of compressed sound still in flight. Drop at the
-/// capture end before a reliable stream can build seconds of obsolete audio.
+/// Cumulative ACKs measure how late compressed sound reaches the controller. On a weak link
+/// the ACKs themselves ride a stream that can stall behind one lost packet, so a late ACK only
+/// lowers the bitrate; sound keeps flowing and the QUIC datagram queue drops what goes stale.
+/// Only a link that has returned nothing for a long while is reduced to occasional probes.
 struct AudioFlow {
     private var pending: [(sequence: UInt32, time: Double)] = []
     private var bestRTT: Double?
@@ -504,15 +616,24 @@ struct AudioFlow {
     private var measuredSince: Double?
     private var lastPressure = -Double.infinity
     private var lastChange = -Double.infinity
+    private var lastAck: Double?
+    private var lastProbe = -Double.infinity
     private var started: Double?
-    private static let rates = [48_000, 64_000, 96_000, 128_000, 192_000]
+    /// AAC-ELD stereo at 48 kHz cannot go below 64 kbps.
+    private static let rates = [64_000, 80_000, 96_000, 128_000, 192_000]
+    /// With no ACK for this long the link is treated as gone rather than slow.
+    static let silentLink = 1.5
     private var level = 2
     var bitrate: Int { Self.rates[level] }
 
     mutating func acknowledge(_ sequence: UInt32, now: Double) {
-        guard let index = pending.firstIndex(where: { $0.sequence == sequence }) else { return }
+        lastAck = now
+        // Everything up to the acknowledged packet has been answered for.
+        guard let index = pending.lastIndex(where: { sequence &- $0.sequence < 1 << 31 }) else { return }
+        let matched = pending[index].sequence == sequence
         let delay = max(0, now - pending[index].time)
         pending.removeFirst(index + 1)
+        guard matched else { return }
         if measuredSince == nil { measuredSince = now }
         windowMinimum = min(windowMinimum, delay)
         if now - (measuredSince ?? now) >= 8 {
@@ -534,13 +655,17 @@ struct AudioFlow {
 
     mutating func admit(_ sequence: UInt32, duration: Double, now: Double) -> Bool {
         if started == nil { started = now }
-        let window = min(0.8, (bestRTT ?? 0.15) + 0.10)
-        if pending.count >= Int(ceil(window / duration)) {
+        // Sound unanswered this long is too late to play: count it as lost and as pressure.
+        let window = min(0.8, max(0.3, (bestRTT ?? 0.15) + 0.25))
+        if let oldest = pending.first, now - oldest.time >= window {
             congested(now)
-            // Datagram loss can include the whole outstanding window. Probe with
-            // fresh audio so a returning link can acknowledge us again.
-            guard let last = pending.last, now - last.time >= 0.12 else { return false }
-            pending.removeFirst()
+            pending.removeAll { now - $0.time >= window }
+        }
+        if now - (lastAck ?? started ?? now) >= Self.silentLink {
+            congested(now)
+            // Probe with fresh audio so a returning link can acknowledge us again.
+            guard now - lastProbe >= 0.12 else { return false }
+            lastProbe = now
         }
         if let bestRTT, now - max(lastPressure, lastChange, started ?? now) >= 6 {
             let maxLevel = bestRTT < 0.025 ? Self.rates.count - 1 : Self.rates.count - 2
