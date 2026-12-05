@@ -1,88 +1,23 @@
+use super::media::{self, Feedback, Records, record};
 use koko_capture::windows::{CaptureThread, VideoCapture, VideoCodec, VideoOptions};
-use koko_proto::{
-    FEEDBACK_ACK, FEEDBACK_KEY_FRAME, MAX_VIDEO_PACKET, VIDEO_ERROR, VIDEO_FRAME_KEY,
-    VIDEO_SEQUENCED_FRAME, VIDEO_STREAM_INFO, feedback_length,
-};
-use std::{
-    io,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
-    },
-    thread,
-    time::Duration,
-};
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    net::windows::named_pipe::ClientOptions,
-    sync::mpsc,
-};
-
-struct Feedback {
-    closed: AtomicBool,
-    key: AtomicBool,
-    received: AtomicU32,
-}
+use koko_proto::{VIDEO_FRAME_KEY, VIDEO_SEQUENCED_FRAME, VIDEO_STREAM_INFO};
+use std::{io, sync::atomic::Ordering, thread, time::Duration};
 
 pub(super) fn start(pipe: &str, options: VideoOptions, acknowledged: bool) -> io::Result<()> {
-    let channel = ClientOptions::new().open(pipe)?;
-    let (mut input, mut output) = tokio::io::split(channel);
-    let (send, mut receive) = mpsc::channel::<Vec<u8>>(2);
-    let state = Arc::new(Feedback {
-        closed: AtomicBool::new(false),
-        key: AtomicBool::new(false),
-        received: AtomicU32::new(0),
-    });
-    let worker_state = state.clone();
-    thread::Builder::new()
-        .name("koko-video".into())
-        .spawn(move || {
-            if let Err(error) = encode(options, acknowledged, &worker_state, &send)
-                && !worker_state.closed.load(Ordering::Relaxed)
-            {
-                eprintln!("Windows video failed: {error}");
-                let _ = record(&send, VIDEO_ERROR, b"video_capture_failed");
-            }
-        })?;
-    tokio::spawn(async move {
-        let write = async {
-            while let Some(packet) = receive.recv().await {
-                if output.write_all(&packet).await.is_err() {
-                    break;
-                }
-            }
-        };
-        tokio::select! { () = write => {}, () = read_feedback(&mut input, &state) => {} }
-        state.closed.store(true, Ordering::Relaxed);
-    });
-    Ok(())
-}
-
-async fn read_feedback(input: &mut (impl AsyncRead + Unpin), state: &Feedback) {
-    let mut header = [0; 5];
-    while input.read_exact(&mut header).await.is_ok() {
-        let length = u32::from_be_bytes(header[..4].try_into().unwrap());
-        if feedback_length(header[4]) != Some(length) {
-            break;
-        }
-        match header[4] {
-            FEEDBACK_ACK => match input.read_u32().await {
-                Ok(sequence) => state
-                    .received
-                    .store(sequence.wrapping_add(1), Ordering::Relaxed),
-                Err(_) => break,
-            },
-            FEEDBACK_KEY_FRAME => state.key.store(true, Ordering::Relaxed),
-            _ => break,
-        }
-    }
+    media::serve(
+        pipe,
+        "koko-video",
+        2,
+        "video_capture_failed",
+        move |state, send| encode(options, acknowledged, state, send),
+    )
 }
 
 fn encode(
     options: VideoOptions,
     acknowledged: bool,
     state: &Feedback,
-    send: &mpsc::Sender<Vec<u8>>,
+    send: &Records,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let capture = CaptureThread::new()?;
     let mut video = capture
@@ -175,18 +110,6 @@ fn stream_info(video: &VideoCapture) -> serde_json::Result<Vec<u8>> {
     serde_json::to_vec(
         &serde_json::json!({"encoder": encoder, "capture": video.capture_method(), "bitrate": video.bitrate, "fps": video.fps, "cursorIncluded": video.cursor}),
     )
-}
-
-fn record(send: &mpsc::Sender<Vec<u8>>, kind: u8, payload: &[u8]) -> bool {
-    let size = payload.len() + 1;
-    if size > MAX_VIDEO_PACKET {
-        return false;
-    }
-    let mut packet = Vec::with_capacity(4 + size);
-    packet.extend_from_slice(&(size as u32).to_be_bytes());
-    packet.push(kind);
-    packet.extend_from_slice(payload);
-    send.blocking_send(packet).is_ok()
 }
 
 fn annex_b(data: &[u8]) -> Vec<&[u8]> {

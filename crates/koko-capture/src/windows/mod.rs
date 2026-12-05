@@ -1,4 +1,5 @@
 //! Read-only access to the interactive Windows desktop.
+mod audio;
 mod displays;
 mod duplication;
 mod frame;
@@ -31,6 +32,7 @@ use windows::{
     core::{Error, HRESULT},
 };
 
+pub use audio::{AacEncoder, CHANNELS, FRAMES_PER_PACKET, SAMPLE_RATE, SystemAudio};
 pub use video::{VideoCapture, VideoOptions};
 pub use video_encoder::VideoCodec;
 

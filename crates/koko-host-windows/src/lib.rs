@@ -1,6 +1,7 @@
 //! Local application interface to the bundled daemon. Pairing, scope and session
 //! enforcement stay in the daemon; the desktop backend owns the local input policy.
 pub mod agent_policy;
+pub mod audio;
 mod command;
 mod process;
 mod protocol;

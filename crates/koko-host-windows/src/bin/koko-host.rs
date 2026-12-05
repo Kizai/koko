@@ -1,9 +1,15 @@
+#[cfg(windows)]
+#[path = "koko_host/audio.rs"]
+mod audio;
 #[cfg(any(windows, test))]
 #[path = "koko_host/desktop_worker.rs"]
 mod desktop_worker;
 #[cfg(windows)]
 #[path = "koko_host/gui_bridge.rs"]
 mod gui_bridge;
+#[cfg(windows)]
+#[path = "koko_host/media.rs"]
+mod media;
 #[cfg(windows)]
 #[path = "koko_host/power.rs"]
 mod power;
@@ -79,7 +85,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(windows)]
 mod console {
     use super::{
-        HostOptions,
+        HostOptions, audio,
         desktop_worker::{Action, DesktopWorker, next_action},
         gui_bridge, pair_decision,
         power::Away,
@@ -344,6 +350,22 @@ mod console {
                                         }
                                     }
                                 }
+                                RemoteCommand::Audio {
+                                    timestamps,
+                                    feedback,
+                                    ..
+                                } => match audio::start(
+                                    request.video_socket.as_deref().unwrap_or_default(),
+                                    timestamps,
+                                    feedback,
+                                ) {
+                                    Ok(()) => RemoteReply::Ok,
+                                    Err(error) => {
+                                        eprintln!("Cannot start Windows audio: {error}");
+                                        RemoteReply::error("audio_capture_failed")
+                                    }
+                                },
+                                RemoteCommand::AudioVolume { level } => audio::volume(level),
                                 RemoteCommand::Displays
                                 | RemoteCommand::Screenshot
                                 | RemoteCommand::Capture { .. }

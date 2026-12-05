@@ -206,6 +206,8 @@ Windows 控制端按 Set 1 make 和 E0 区分主回车与小键盘回车、独�
 
 交付顺序为 1.1 → 1.2 → 1.3 → 1.4 → 1.6 → 1.7 → 1.5。1.1 与 1.2 的代码及自动测试已交付，安装、启动及逐项验收见[显示器、截图、键鼠与生命周期实机验收](./windows-1.2-acceptance.md)。0B.5 与 0B.6 仍需 macOS 实机样例核对。
 
+1.5 已接入：`koko-capture` 的 `SystemAudio` 以 WASAPI 共享模式环回采集默认播放设备，请求 48 kHz 双声道 16 位 PCM，由音频引擎自动转换混音格式，并在同一设备播放静音，保证无声时仍连续出包；`AacEncoder` 使用系统 AAC 编码器（`AACMFTEncoder`）输出原始 AAC-LC，每包 1024 采样。`koko-host` 的 `audio.rs` 按 macOS 被控端的记录顺序发送 `audioFeedback`、`audioFormat`、`audioPTSUs` 与带序号的 `audioFrame`，Magic Cookie 为与 Apple 编码器同构的 MPEG-4 ES 描述符，已在 macOS 上用 CoreAudio 解码实测。码率固定 128 kbps：系统编码器只有 96–192 kbps 四档，换档需重建编码器并产生爆音，因此只保留按确认判断链路中断后每 120 ms 试探一包的节流（`koko_host_windows::audio::AudioPacing`）。每秒检查一次默认播放设备，变化后重开采集，编码器不中断。`audio_volume` 在独立短线程上通过 `IAudioEndpointVolume` 读写系统音量，不占用截图线程。实机仍需按 1.5 的通过条件验证声画同步、弱网表现和音量调节。
+
 1.3 已接入 Windows 持续采集、D3D11 缩放及 NV12 转换、Media Foundation H.264 / H.265 和现有 QUIC 视频通道。Windows 使用控制端声明的 HEVC 解码能力选择 H.265 硬编，兼容路径采用 H.264。帧率按 Windows 采集时间戳调度，硬件链路支持验证 1080p120 与 1080p165。
 
 性能测试应从当前交互桌面启动，并确认动画窗口出现在采集画面里。Windows 自动化可能在独立桌面启动测试窗口，此时窗口自身的重绘次数与实际被采集的画面无关。通过视频格式记录核对分辨率，按完整秒窗口统计接收帧率及收帧间隔。Mac 与 Windows 双机性能、显示模式切换和锁屏恢复按下表继续验收。
