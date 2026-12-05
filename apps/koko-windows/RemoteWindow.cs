@@ -200,9 +200,9 @@ namespace KoKo.WindowsApp
             };
             surface.LostKeyboardFocus += (sender, args) => ReleaseInput();
             surface.LostMouseCapture += (sender, args) => { if (Mouse.LeftButton == MouseButtonState.Pressed || Mouse.RightButton == MouseButtonState.Pressed) ReleaseInput(); };
-            Deactivated += (sender, args) => { localShortcuts.Clear(); ReleaseInput(); };
+            Deactivated += (sender, args) => { localShortcuts.Clear(); clipboardKeys.Clear(); ReleaseInput(); };
             SourceInitialized += (sender, args) => {
-                hwnd = (HwndSource)PresentationSource.FromVisual(this);
+                hwnd = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
                 ComponentDispatcher.ThreadFilterMessage += FilterKeyboard;
             };
             LocationChanged += (s, e) => {
@@ -533,8 +533,25 @@ namespace KoKo.WindowsApp
         void FilterKeyboard(ref MSG msg, ref bool handled)
         {
             // WPF consumes some navigation and accelerator keys before an HwndSource hook sees them.
-            // Only handle messages for this window while the remote image owns keyboard focus.
-            if (!handled && hwnd != null && msg.hwnd == hwnd.Handle && IsActive && surface.IsKeyboardFocusWithin)
+            if (handled || hwnd == null || msg.hwnd != hwnd.Handle || !IsActive || openPanelButton != null) return;
+            // The title bar and monitor tabs can retain focus after returning from another app.
+            // Copy/paste belongs to the session there too. Local panel editors keep normal WPF shortcuts.
+            var vk = msg.wParam.ToInt64();
+            if (vk == 0x43 || vk == 0x56)
+            {
+                var keyCode = (int)vk;
+                if (msg.message == 0x101 && clipboardKeys.Remove(keyCode)) { handled = true; return; }
+                if (msg.message == 0x100 && clipboardStream && Interactive && Pressed(0x11)
+                    && !Pressed(0x10) && !Pressed(0x12) && !Pressed(0x5b) && !Pressed(0x5c))
+                {
+                    handled = true;
+                    clipboardKeys.Add(keyCode);
+                    if ((msg.lParam.ToInt64() & (1L << 30)) == 0)
+                        Dispatcher.InvokeAsync(async () => await TransferClipboard(keyCode == 0x43));
+                    return;
+                }
+            }
+            if (surface.IsKeyboardFocusWithin)
                 KeyboardMessage(msg.message, msg.wParam, msg.lParam, ref handled);
         }
 
@@ -558,19 +575,6 @@ namespace KoKo.WindowsApp
                 return;
             }
             if (!Interactive || keyboard == null || vk == 0x13 || vk == 0x2c || vk == 0x91 || vk == 0x03) return;
-            if (!down && clipboardKeys.Remove(vk))
-            {
-                handled = true;
-                return;
-            }
-            if (clipboardStream && down && (vk == 0x43 || vk == 0x56) && Pressed(0x11)
-                && !Pressed(0x10) && !Pressed(0x12) && !Pressed(0x5b) && !Pressed(0x5c))
-            {
-                handled = true;
-                clipboardKeys.Add(vk);
-                if ((raw & (1L << 30)) == 0) Dispatcher.InvokeAsync(async () => await TransferClipboard(vk == 0x43));
-                return;
-            }
             var scan = (int)((raw >> 16) & 0x1ff);
             int code;
             if (!keyboard.TryGetValue(scan.ToString(), out code)) return;
