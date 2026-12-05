@@ -85,11 +85,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         [command, file, bind, peer] if command == "serve" => {
             let identity = load_identity(Path::new(file))?;
             let host = Host {
-                authorized: tokio::sync::watch::channel(Sessions {
-                    human: Some(peer.parse()?),
-                    agent: None,
-                })
-                .1,
+                authorized: tokio::sync::watch::channel(Sessions::human(peer.parse()?)).1,
             };
             let endpoint = bind_host(identity, bind.parse()?).await?;
             let router = Router::builder(endpoint).accept(ALPN, host).spawn();

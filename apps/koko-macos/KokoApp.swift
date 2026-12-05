@@ -115,7 +115,7 @@ private final class KokoAppDelegate: NSObject, NSApplicationDelegate {
             NSApp.applicationIconImage = icon
         }
         CloseAction.observeWindows()
-        KeepAwake.shared.update(hosting: false)
+        KeepAwake.shared.refresh()
         connection.pairNotifications.configure()
         connection.pairNotifications.onOpenMain = { [weak self] in self?.opener.openMain() }
         Task { await connection.restoreSharing() }

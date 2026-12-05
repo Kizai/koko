@@ -1,4 +1,5 @@
 import AppKit
+import IOKit.ps
 import IOKit.pwr_mgt
 import ServiceManagement
 
@@ -17,8 +18,10 @@ enum LaunchAtLogin {
     }
 }
 
-/// Keeps the Mac from sleeping when idle, so it stays reachable. The screen may still turn off,
-/// and closing the lid still sleeps the Mac.
+/// Keeps the Mac from sleeping when idle, so it stays reachable, also while the screen is locked.
+/// The screen may still turn off, and closing the lid still sleeps the Mac: macOS only keeps a
+/// closed Mac awake on power with an external display. On battery the Mac may sleep between
+/// sessions unless the person allows otherwise; a running remote session always keeps it awake.
 @MainActor
 final class KeepAwake {
     enum Mode: String, CaseIterable, Identifiable {
@@ -34,15 +37,28 @@ final class KeepAwake {
     }
 
     static let key = "keepAwake"
+    static let batteryKey = "keepAwakeOnBattery"
     static let shared = KeepAwake()
     private var assertion = IOPMAssertionID(0)
+    private var powerSource: CFRunLoopSource?
+    var hosting = false { didSet { refresh() } }
+    /// A person or agent is using this Mac remotely.
+    var inSession = false { didSet { refresh() } }
 
     static var mode: Mode {
-        Mode(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .never
+        Mode(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .sharing
     }
 
-    func update(hosting: Bool) {
-        let wanted = Self.mode == .always || (Self.mode == .sharing && hosting)
+    private static var onBattery: Bool {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let type = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() else { return false }
+        return type as String == kIOPMBatteryPowerKey
+    }
+
+    func refresh() {
+        let mode = Self.mode
+        let onBatteryAllowed = inSession || UserDefaults.standard.bool(forKey: Self.batteryKey) || !Self.onBattery
+        let wanted = (mode == .always || (mode == .sharing && hosting)) && onBatteryAllowed
         if wanted, assertion == 0 {
             IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleSystemSleep as CFString,
                                         IOPMAssertionLevel(kIOPMAssertionLevelOn),
@@ -50,6 +66,35 @@ final class KeepAwake {
         } else if !wanted, assertion != 0 {
             IOPMAssertionRelease(assertion)
             assertion = 0
+        }
+        if mode != .never, powerSource == nil,
+           let source = IOPSNotificationCreateRunLoopSource({ _ in
+               MainActor.assumeIsolated { KeepAwake.shared.refresh() }
+           }, nil)?.takeRetainedValue() {
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+            powerSource = source
+        }
+    }
+}
+
+/// Locks this Mac's screen when a remote session ends, as a person leaving their desk would.
+/// Locking is not sleep: KoKo, its daemon and the network stay up, so the Mac stays reachable.
+@MainActor
+enum ScreenLock {
+    static let key = "lockAfterRemoteSession"
+
+    static var isEnabled: Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
+
+    /// macOS has no public call that locks the screen. `SACLockScreenImmediate` in the private
+    /// login framework locks at once. If a macOS update removes it, KoKo presses the system Lock Screen shortcut, ⌃⌘Q, instead; a host
+    /// already has the Accessibility permission that needs.
+    static func lock() {
+        typealias LockScreen = @convention(c) () -> Int32
+        if let framework = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY),
+           let symbol = dlsym(framework, "SACLockScreenImmediate") {
+            _ = unsafeBitCast(symbol, to: LockScreen.self)()
+        } else {
+            try? postLockScreenShortcut()
         }
     }
 }

@@ -21,7 +21,7 @@ use std::sync::Arc;
 use crate::arbiter::Arbiter;
 use crate::audit::Audit;
 use crate::outbox::Outbox;
-use crate::session::{Sessions, report_end};
+use crate::session::{HumanPresence, Sessions, report_end};
 
 pub(crate) struct DesktopRequest {
     command: RemoteCommand,
@@ -204,6 +204,7 @@ impl Drop for MediaTurn<'_> {
 
 impl ProtocolHandler for RemoteHost {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let _presence = HumanPresence::enter(&self.sessions, connection.remote_id());
         let mut pointer = None;
         let result = self.serve(&connection, &mut pointer).await;
         if pointer.is_some() {
@@ -972,6 +973,7 @@ mod tests {
         let (sessions, _) = watch::channel(Sessions {
             human: Some(person.public()),
             agent: Some((agent.public(), Scope::Observer)),
+            ..Sessions::default()
         });
         let (app_desktop, mut requests) = AppDesktop::channel();
         let router = Router::builder(endpoint)
@@ -1410,6 +1412,7 @@ mod tests {
         let (sessions, _) = watch::channel(Sessions {
             human: Some(person.public()),
             agent: Some((agent.public(), Scope::AgentSafe)),
+            ..Sessions::default()
         });
         let arbiter = Arc::new(Arbiter::new(Duration::ZERO, Duration::from_secs(60)));
         let (app_desktop, mut requests) = AppDesktop::channel();
@@ -1494,6 +1497,7 @@ mod tests {
         let (sessions, _) = watch::channel(Sessions {
             human: None,
             agent: Some((agent.public(), Scope::AgentSafe)),
+            ..Sessions::default()
         });
         let arbiter = Arc::new(Arbiter::new(Duration::ZERO, Duration::from_secs(60)));
         let router = Router::builder(endpoint)
@@ -1546,6 +1550,7 @@ mod tests {
         let (sessions, _) = watch::channel(Sessions {
             human: None,
             agent: Some((agent.public(), Scope::AgentSafe)),
+            ..Sessions::default()
         });
         let arbiter = Arc::new(Arbiter::new(Duration::ZERO, Duration::from_secs(60)));
         let (app_desktop, mut requests) = AppDesktop::channel();
@@ -1617,6 +1622,7 @@ mod tests {
         let (sessions, _) = watch::channel(Sessions {
             human: None,
             agent: Some((agent.public(), Scope::AgentSafe)),
+            ..Sessions::default()
         });
         let router = Router::builder(endpoint)
             .accept(

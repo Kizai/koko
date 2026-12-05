@@ -28,7 +28,7 @@ use crate::{
     audit::Audit,
     desktop::{AppDesktop, AppDesktopRequests, RemoteHost},
     outbox::Outbox,
-    session::{Sessions, report_end},
+    session::{Absence, HUMAN_ABSENCE, Sessions, report_end},
     trust::{Trust, TrustRecord},
 };
 
@@ -300,6 +300,7 @@ struct HostState {
     target: Option<EndpointAddr>,
     pending: Option<(u64, PairRequest)>,
     request_number: u64,
+    absence: Absence,
 }
 
 impl HostState {
@@ -376,7 +377,7 @@ impl HostState {
         match &request.agent {
             None => {
                 self.sessions
-                    .send_modify(|sessions| sessions.human = Some(request.peer));
+                    .send_modify(|sessions| sessions.admit_human(request.peer));
                 println!("Pair approved");
             }
             Some(agent) => {
@@ -400,6 +401,26 @@ impl HostState {
             && let Some(direct) = direct_invite(target, &code)
         {
             println!("Pair invite: {direct}");
+        }
+    }
+
+    fn end_human(&mut self) {
+        if self
+            .sessions
+            .send_if_modified(|sessions| sessions.human.take().is_some())
+        {
+            report_end(PeerKind::Human);
+            self.outbox.clear();
+        }
+    }
+
+    /// Ends the person's session once their controller has been gone for `HUMAN_ABSENCE`.
+    fn expire_absent_human(&mut self, now: Instant) {
+        let expired = self
+            .absence
+            .expired(&self.sessions.borrow(), now, HUMAN_ABSENCE);
+        if expired {
+            self.end_human();
         }
     }
 
@@ -440,13 +461,7 @@ impl HostState {
             // Ends the current remote session without turning sharing off, so the host owner can
             // stop a viewer and still let another device in with the refreshed code.
             "end-session" => {
-                if self
-                    .sessions
-                    .send_if_modified(|sessions| sessions.human.take().is_some())
-                {
-                    report_end(PeerKind::Human);
-                    self.outbox.clear();
-                }
+                self.end_human();
                 return;
             }
             "stop-agent" => {
@@ -638,6 +653,7 @@ pub(crate) async fn serve(
         target: Some(target),
         pending: None,
         request_number: 0,
+        absence: Absence::default(),
     };
     let mut had_human = false;
     let interrupt = tokio::signal::ctrl_c();
@@ -651,7 +667,10 @@ pub(crate) async fn serve(
                 result?;
                 break;
             }
-            _ = tick.tick() => state.arbiter.expire(),
+            _ = tick.tick() => {
+                state.arbiter.expire();
+                state.expire_absent_human(Instant::now());
+            }
             Ok(()) = session_changes.changed() => {
                 let has_human = session_changes.borrow_and_update().human.is_some();
                 if had_human && !has_human {
@@ -741,6 +760,7 @@ mod tests {
                 target: None,
                 pending: None,
                 request_number: 0,
+                absence: Absence::default(),
             },
             _trust: directory,
         })
@@ -904,6 +924,7 @@ mod tests {
             target: None,
             pending: None,
             request_number: 0,
+            absence: Absence::default(),
         };
         state.command("custom-code KOKO2026");
         assert!(state.codes.lock().unwrap().custom.is_some());
@@ -989,6 +1010,33 @@ mod tests {
                 .await
                 .is_empty(),
             "a person's waiting files go with their session"
+        );
+        host.router.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_person_who_stays_away_loses_the_session() -> Result<(), Box<dyn Error>> {
+        let mut host = test_host().await?;
+        let person = SecretKey::generate().public();
+        let agent = SecretKey::generate().public();
+        host.state.sessions.send_modify(|sessions| {
+            sessions.admit_human(person);
+            sessions.agent = Some((agent, Scope::Observer));
+        });
+        let start = Instant::now();
+
+        host.state.expire_absent_human(start);
+        host.state.expire_absent_human(start + HUMAN_ABSENCE / 2);
+        assert_eq!(host.state.sessions.borrow().human, Some(person));
+
+        host.state.expire_absent_human(start + HUMAN_ABSENCE);
+        let sessions = host.state.sessions.borrow().clone();
+        assert_eq!(sessions.human, None);
+        assert_eq!(
+            sessions.agent,
+            Some((agent, Scope::Observer)),
+            "the agent's session does not depend on the person's connection"
         );
         host.router.shutdown().await?;
         Ok(())

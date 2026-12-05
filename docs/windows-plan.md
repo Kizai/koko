@@ -63,7 +63,7 @@ Windows 端按文档中的协议格式实现。实机样例与采集方法见 [�
 | --- | --- | --- |
 | 最低系统版本 | Windows 10 21H2（19044）及以上，Windows 11 为主测平台 | Windows.Graphics.Capture 要求 1903 及以上；`WDA_EXCLUDEFROMCAPTURE`（把指示条排除在画面外）要求 2004 及以上；去掉采集黄框要求 Windows 11 |
 | 数据目录 | `%USERPROFILE%\.koko\` | 与 macOS 的 `~/.koko/` 同构，文档和 MCP 配置可以通用。备选是 `%APPDATA%\Koko\` |
-| 锁屏、UAC 安全桌面、登录界面 | 本轮不支持 | 支持这些需要 Windows 服务运行在 session 0，并在 winlogon 桌面拉起辅助进程，工作量与阶段 1 相当，放到后续阶段 |
+| 锁屏、UAC 安全桌面、登录界面 | 本轮不支持 | 支持这些需要 Windows 服务运行在 session 0，并在 winlogon 桌面拉起辅助进程，工作量与阶段 1 相当，放到后续阶段。远程结束后锁屏与共享时保持唤醒已实现，锁屏后在线可重连但看不到锁屏界面，见[远程结束锁屏与保持在线](./remote-lock.md) |
 | 管理员权限窗口 | 本轮不支持注入，但要明确报错 | 受 UIPI 限制，普通权限进程注入不了高权限窗口；要支持需 `uiAccess=true`，前提是代码签名并安装到 Program Files |
 | 代码签名 | 先不签，记录 SmartScreen 和 Defender 的表现 | 屏幕采集加输入注入的未签名程序容易被安全软件误报 |
 | 设备工具（SSH、终端、端口转发） | 本轮不做 | Windows 作为被控端需要 OpenSSH Server；作为控制端可直接用系统自带的 OpenSSH 客户端 |

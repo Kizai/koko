@@ -390,6 +390,14 @@
                                     <StackPanel><TextBlock Text="关闭窗口时保留在托盘" FontWeight="SemiBold" /><TextBlock Text="共享期间关闭主窗口，远程连接继续运行。" Style="{StaticResource Caption}" Margin="0,4,10,0" TextWrapping="Wrap" /></StackPanel>
                                 </DockPanel></Border>
                                 <Border Style="{StaticResource SettingRow}"><DockPanel>
+                                    <CheckBox x:Name="KeepAwake" Style="{StaticResource SharingSwitch}" DockPanel.Dock="Right" VerticalAlignment="Center" AutomationProperties.Name="共享时保持唤醒" />
+                                    <StackPanel><TextBlock Text="共享时保持唤醒" FontWeight="SemiBold" /><TextBlock Text="开启共享期间阻止闲置睡眠，锁屏后仍可远程连接。屏幕仍会按电源设置关闭；合盖或按电源键仍会睡眠。下次开启共享时生效。" Style="{StaticResource Caption}" Margin="0,4,10,0" TextWrapping="Wrap" /></StackPanel>
+                                </DockPanel></Border>
+                                <Border Style="{StaticResource SettingRow}"><DockPanel>
+                                    <CheckBox x:Name="KeepAwakeOnBattery" Style="{StaticResource SharingSwitch}" DockPanel.Dock="Right" VerticalAlignment="Center" AutomationProperties.Name="使用电池时也保持唤醒" />
+                                    <StackPanel><TextBlock Text="使用电池时也保持唤醒" FontWeight="SemiBold" /><TextBlock Text="关闭时，用电池供电只在远程会话进行中保持唤醒，空闲时按电源设置睡眠，睡眠后无法远程连接。下次开启共享时生效。" Style="{StaticResource Caption}" Margin="0,4,10,0" TextWrapping="Wrap" /></StackPanel>
+                                </DockPanel></Border>
+                                <Border Style="{StaticResource SettingRow}"><DockPanel>
                                     <Button x:Name="OpenData" Content="打开目录" DockPanel.Dock="Right" Margin="0" />
                                     <StackPanel><TextBlock Text="应用数据" FontWeight="SemiBold" /><TextBlock Text="设备配置和共享进程日志保存在本机。" Style="{StaticResource Caption}" Margin="0,4,10,0" TextWrapping="Wrap" /></StackPanel>
                                 </DockPanel></Border>
@@ -400,6 +408,10 @@
                                 <Border Style="{StaticResource SettingRow}"><DockPanel>
                                     <CheckBox x:Name="HideCodeSetting" Style="{StaticResource SharingSwitch}" DockPanel.Dock="Right" VerticalAlignment="Center" AutomationProperties.Name="默认隐藏临时验证码" />
                                     <StackPanel><TextBlock Text="默认隐藏临时验证码" FontWeight="SemiBold" /><TextBlock Text="需要读出验证码时，在远程协助页点击显示。" Style="{StaticResource Caption}" Margin="0,4,10,0" TextWrapping="Wrap" /></StackPanel>
+                                </DockPanel></Border>
+                                <Border Style="{StaticResource SettingRow}"><DockPanel>
+                                    <CheckBox x:Name="LockAfterSession" Style="{StaticResource SharingSwitch}" DockPanel.Dock="Right" VerticalAlignment="Center" AutomationProperties.Name="远程结束后自动锁屏" />
+                                    <StackPanel><TextBlock Text="远程结束后自动锁屏" FontWeight="SemiBold" /><TextBlock Text="控制端断开或失联 30 秒后锁定本机。锁屏不会退出登录，KoKo 保持在线，可再次连接；锁屏界面暂不能远程查看和输入密码。在本机结束会话时不锁屏。下次开启共享时生效。" Style="{StaticResource Caption}" Margin="0,4,10,0" TextWrapping="Wrap" /></StackPanel>
                                 </DockPanel></Border>
                                 <Border Style="{StaticResource SettingRow}"><DockPanel>
                                     <Button x:Name="ForgetTrusted" Content="清除信任" DockPanel.Dock="Right" Margin="0" IsEnabled="False" />

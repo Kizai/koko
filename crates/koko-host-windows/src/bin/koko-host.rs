@@ -5,8 +5,48 @@ mod desktop_worker;
 #[path = "koko_host/gui_bridge.rs"]
 mod gui_bridge;
 #[cfg(windows)]
+#[path = "koko_host/power.rs"]
+mod power;
+#[cfg(any(windows, test))]
+#[path = "koko_host/session_lock.rs"]
+mod session_lock;
+#[cfg(windows)]
 #[path = "koko_host/video.rs"]
 mod video;
+
+/// Behaviour the app can turn off or on with flags after the device name.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq)]
+struct HostOptions {
+    cross_system_shortcuts: bool,
+    lock_after_session: bool,
+    keep_awake: bool,
+    keep_awake_on_battery: bool,
+}
+
+#[cfg(any(windows, test))]
+impl HostOptions {
+    const DEFAULT: Self = Self {
+        cross_system_shortcuts: true,
+        lock_after_session: true,
+        keep_awake: true,
+        keep_awake_on_battery: false,
+    };
+
+    fn parse(flags: &[String]) -> Option<Self> {
+        let mut options = Self::DEFAULT;
+        for flag in flags {
+            match flag.as_str() {
+                "--no-cross-system-shortcuts" => options.cross_system_shortcuts = false,
+                "--no-lock-after-session" => options.lock_after_session = false,
+                "--no-keep-awake" => options.keep_awake = false,
+                "--keep-awake-on-battery" => options.keep_awake_on_battery = true,
+                _ => return None,
+            }
+        }
+        Some(options)
+    }
+}
 
 #[cfg(not(windows))]
 fn main() -> std::process::ExitCode {
@@ -39,8 +79,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(windows)]
 mod console {
     use super::{
+        HostOptions,
         desktop_worker::{Action, DesktopWorker, next_action},
-        gui_bridge, pair_decision, video,
+        gui_bridge, pair_decision,
+        power::Away,
+        video,
     };
     use koko_host_windows::{
         Command, DesktopBackend, Event, Host, Origin, WindowsDesktopBackend, WindowsDesktopInput,
@@ -76,8 +119,8 @@ mod console {
         } else {
             (false, args.as_slice())
         };
-        const USAGE: &str = "usage: koko-host [<key-file> <bind-ip:port> <device-name> [--no-cross-system-shortcuts]]\n       koko-host --help | --version";
-        let (key, bind, name, cross_system_shortcuts) = match args {
+        const USAGE: &str = "usage: koko-host [<key-file> <bind-ip:port> <device-name> [--no-cross-system-shortcuts] [--no-lock-after-session] [--no-keep-awake] [--keep-awake-on-battery]]\n       koko-host --help | --version";
+        let (key, bind, name, options) = match args {
             [] => {
                 let directory = koko_p2p::data_directory()?;
                 fs::create_dir_all(&directory)?;
@@ -86,7 +129,7 @@ mod console {
                     directory.join("host.key"),
                     SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT)),
                     name,
-                    true,
+                    HostOptions::DEFAULT,
                 )
             }
             [flag] if flag == "--help" => {
@@ -104,15 +147,22 @@ mod console {
                 println!("{}", gui_bridge::keyboard_map());
                 return Ok(());
             }
-            [key, bind, name] => (PathBuf::from(key), bind.parse()?, name.clone(), true),
-            [key, bind, name, flag] if flag == "--no-cross-system-shortcuts" => {
-                (PathBuf::from(key), bind.parse()?, name.clone(), false)
-            }
+            [key, bind, name, flags @ ..] => (
+                PathBuf::from(key),
+                bind.parse()?,
+                name.clone(),
+                HostOptions::parse(flags).ok_or(USAGE)?,
+            ),
             _ => return Err(USAGE.into()),
         };
         koko_capture::windows::enable_per_monitor_dpi()?;
         let device_name = name.clone();
-        let mut input = WindowsDesktopInput::new(cross_system_shortcuts);
+        let mut input = WindowsDesktopInput::new(options.cross_system_shortcuts);
+        let mut away = Away::new(
+            options.lock_after_session,
+            options.keep_awake,
+            options.keep_awake_on_battery,
+        )?;
         let mut desktop = DesktopWorker::new(move || {
             let mut backend =
                 WindowsDesktopBackend::new(device_name, gui).map_err(io::Error::other)?;
@@ -133,13 +183,21 @@ mod console {
         let mut host = Host::spawn(&daemon, &key, bind, &name)
             .map_err(|error| format!("Could not start {}: {error}", daemon.display()))?;
         let result = if gui {
-            serve(&mut host, &mut desktop, &mut input, &mut lines, true).await
+            serve(
+                &mut host,
+                &mut desktop,
+                &mut input,
+                &mut away,
+                &mut lines,
+                true,
+            )
+            .await
         } else {
             println!("Starting KoKo host {name:?} (PID {})", std::process::id());
             println!("Press Ctrl+C to stop sharing");
             tokio::select! {
                 result = tokio::signal::ctrl_c() => result,
-                result = serve(&mut host, &mut desktop, &mut input, &mut lines, false) => result,
+                result = serve(&mut host, &mut desktop, &mut input, &mut away, &mut lines, false) => result,
             }
         };
         input.release();
@@ -157,6 +215,7 @@ mod console {
         host: &mut Host,
         desktop: &mut DesktopWorker,
         input: &mut WindowsDesktopInput,
+        away: &mut Away,
         lines: &mut mpsc::Receiver<io::Result<String>>,
         gui: bool,
     ) -> io::Result<()> {
@@ -169,8 +228,11 @@ mod console {
             match next_action(host.next_event(), lines, desktop).await {
                 Action::Event(event) => {
                     let event = event?;
-                    if gui && let Some(event) = &event {
-                        gui_bridge::report(event);
+                    if let Some(event) = &event {
+                        away.observe(event);
+                        if gui {
+                            gui_bridge::report(event);
+                        }
                     }
                     match event {
                         Some(Event::Listening(address)) if !gui => {
@@ -328,6 +390,13 @@ mod console {
                                     host.send(Command::DesktopReply(current, &reply)).await?;
                                 }
                             } else if let Some(command) = action.command(&mut pending) {
+                                if matches!(
+                                    action,
+                                    gui_bridge::Action::EndSession
+                                        | gui_bridge::Action::ForgetTrusted
+                                ) {
+                                    away.end_here();
+                                }
                                 host.send(command).await?;
                             }
                         }
@@ -356,6 +425,24 @@ mod console {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_host_options_after_the_device_name() {
+        let flags = |list: &[&str]| list.iter().map(|flag| flag.to_string()).collect::<Vec<_>>();
+        assert_eq!(HostOptions::parse(&[]), Some(HostOptions::DEFAULT));
+        assert_eq!(
+            HostOptions::parse(&flags(&[
+                "--no-lock-after-session",
+                "--keep-awake-on-battery"
+            ])),
+            Some(HostOptions {
+                lock_after_session: false,
+                keep_awake_on_battery: true,
+                ..HostOptions::DEFAULT
+            })
+        );
+        assert_eq!(HostOptions::parse(&flags(&["--lock"])), None);
+    }
 
     #[test]
     fn ties_console_approval_to_the_shown_request() {

@@ -19,7 +19,9 @@ struct KokoSettingsView: View {
     @AppStorage("preferLAN") private var preferLAN = true
     @AppStorage("adaptiveStreaming") private var adaptiveStreaming = true
     @AppStorage("mapWindowsModifiers") private var mapWindowsModifiers = true
-    @AppStorage(KeepAwake.key) private var keepAwake = KeepAwake.Mode.never.rawValue
+    @AppStorage(KeepAwake.key) private var keepAwake = KeepAwake.Mode.sharing.rawValue
+    @AppStorage(KeepAwake.batteryKey) private var keepAwakeOnBattery = false
+    @AppStorage(ScreenLock.key) private var lockAfterRemote = true
     @AppStorage(CloseAction.key) private var closeAction = CloseAction.menuBar.rawValue
     @AppStorage("dragSendPanel") private var dragSendPanel = true
     @ViewState private var launchAtLogin = LaunchAtLogin.isEnabled
@@ -76,10 +78,28 @@ struct KokoSettingsView: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("让这台 Mac 保持唤醒状态")
-                                Text("防止闲置时进入睡眠导致无法远程访问。屏幕仍可关闭，合上屏幕后仍会睡眠。")
+                                Text("防止闲置时进入睡眠导致无法远程访问，锁屏后仍保持在线。屏幕仍可关闭；合上屏幕后仍会睡眠，除非接着电源和外接显示器。")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                         }
+                        if keepAwake != KeepAwake.Mode.never.rawValue {
+                            Toggle(isOn: $keepAwakeOnBattery) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("使用电池时也保持唤醒")
+                                    Text("关闭时，用电池供电的 Mac 只在远程会话进行中保持唤醒，空闲时按系统设置睡眠，睡眠后无法远程连接。")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            .toggleStyle(.switch)
+                        }
+                        Toggle(isOn: $lockAfterRemote) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("远程结束后自动锁屏")
+                                Text("控制端断开或失联 30 秒后锁定这台 Mac。锁屏不是睡眠，KoKo 保持在线，可再次远程连接。在本机结束会话时不锁屏。")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .toggleStyle(.switch)
                         Picker("关闭窗口时", selection: $closeAction) {
                             ForEach(CloseAction.allCases) { Text($0.title).tag($0.rawValue) }
                         }
@@ -209,7 +229,8 @@ struct KokoSettingsView: View {
             }
         }
         .frame(width: 560, height: 520)
-        .onChange(of: keepAwake) { _ in KeepAwake.shared.update(hosting: connection.isHosting) }
+        .onChange(of: keepAwake) { _ in KeepAwake.shared.refresh() }
+        .onChange(of: keepAwakeOnBattery) { _ in KeepAwake.shared.refresh() }
         .onChange(of: dragSendPanel) { _ in connection.refreshSendPanel() }
         .alert("无法更改开机自启动", isPresented: Binding(get: { loginError != nil }, set: { if !$0 { loginError = nil } })) {
             Button("好") {}

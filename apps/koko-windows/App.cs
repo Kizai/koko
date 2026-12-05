@@ -27,6 +27,9 @@ namespace KoKo.WindowsApp
         public bool CrossSystemShortcuts { get; set; }
         public bool KeepInTray { get; set; }
         public bool HideCode { get; set; }
+        public bool LockAfterSession { get; set; }
+        public bool KeepAwake { get; set; }
+        public bool KeepAwakeOnBattery { get; set; }
         public List<Device> History { get; set; }
         public List<Device> Favorites { get; set; }
         public LocalSettings()
@@ -34,6 +37,8 @@ namespace KoKo.WindowsApp
             CrossSystemShortcuts = true;
             KeepInTray = true;
             HideCode = true;
+            LockAfterSession = true;
+            KeepAwake = true;
             History = new List<Device>();
             Favorites = new List<Device>();
         }
@@ -197,6 +202,9 @@ namespace KoKo.WindowsApp
             At<PasswordBox>("DetailCode").KeyDown += async (sender, args) => { if (args.Key == Key.Enter) { args.Handled = true; await Connect(false, selectedDevice); } };
             BindSetting("KeepTray", settings.KeepInTray, value => settings.KeepInTray = value);
             BindSetting("CrossSystem", settings.CrossSystemShortcuts, value => settings.CrossSystemShortcuts = value);
+            BindSetting("LockAfterSession", settings.LockAfterSession, value => settings.LockAfterSession = value);
+            BindSetting("KeepAwake", settings.KeepAwake, value => settings.KeepAwake = value);
+            BindSetting("KeepAwakeOnBattery", settings.KeepAwakeOnBattery, value => settings.KeepAwakeOnBattery = value);
             BindSetting("HideCodeSetting", settings.HideCode, value => { settings.HideCode = value; revealCode = !value; ShowCode(); });
             Bind("ForgetTrusted", async () => {
                 if (MessageBox.Show(window, "清除后会结束当前共享会话，下次连接需要重新确认。", "清除信任", MessageBoxButton.OKCancel) == MessageBoxResult.OK)
@@ -318,6 +326,9 @@ namespace KoKo.WindowsApp
             {
                 var args = new List<string> { "--app-bridge", Path.Combine(data, "host.key"), "0.0.0.0:27688", name };
                 if (!settings.CrossSystemShortcuts) args.Add("--no-cross-system-shortcuts");
+                if (!settings.LockAfterSession) args.Add("--no-lock-after-session");
+                if (!settings.KeepAwake) args.Add("--no-keep-awake");
+                if (settings.KeepAwakeOnBattery) args.Add("--keep-awake-on-battery");
                 Enabled("Share", false);
                 SharingStatus("正在启动共享…", false);
                 host = new Helper("koko-host", args.ToArray());

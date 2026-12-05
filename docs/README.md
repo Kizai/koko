@@ -4,6 +4,7 @@
 | --- | --- |
 | 项目介绍、下载、安装和源码构建 | [简体中文 README](../README.md) · [English](./overview.md) |
 | 安装 macOS 测试包，验证局域网连接、显示器唤醒与跨设备粘贴 | [macOS 双机测试](./macos.md) |
+| 远程结束后自动锁屏、锁屏后保持在线，以及 macOS 与 Windows 锁屏机制调研 | [远程结束锁屏与保持在线](./remote-lock.md) |
 | 本机系统权限、远端设备授权和截图验收 | [macOS 权限设计](./macos-permissions.md) |
 | 模块职责、设备授权和通信协议 | [架构设计](./architecture.md) |
 | 在一台 Mac 上自动采集真实 Desktop 回复及音视频协议样例 | [协议样例采集](./protocol-capture.md) |

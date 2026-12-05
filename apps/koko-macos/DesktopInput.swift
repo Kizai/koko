@@ -77,6 +77,11 @@ func postRemoteKey(_ action: String) throws {
     try postKey(CGKeyCode(mapping.0), flags: mapping.1, unicode: [])
 }
 
+/// Presses the system Lock Screen shortcut.
+func postLockScreenShortcut() throws {
+    try postKey(CGKeyCode(kVK_ANSI_Q), flags: [.maskControl, .maskCommand], unicode: [])
+}
+
 /// Modifier keys, in the order they are pressed for a shortcut.
 private let shortcutModifiers: [(CGEventFlags, Int)] = [
     (.maskCommand, kVK_Command), (.maskControl, kVK_Control), (.maskAlternate, kVK_Option), (.maskShift, kVK_Shift),

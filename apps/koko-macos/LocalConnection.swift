@@ -441,10 +441,13 @@ final class LocalConnection: ObservableObject {
     @Published private(set) var customVerificationCode = KeychainCode.load()
     @Published private(set) var isChecking = false
     @Published private(set) var isHosting = false {
-        didSet { KeepAwake.shared.update(hosting: isHosting) }
+        didSet { KeepAwake.shared.hosting = isHosting }
     }
     @Published private(set) var isSharingWithPeer = false {
-        didSet { updateSendPanel() }
+        didSet {
+            updateSendPanel()
+            KeepAwake.shared.inSession = isSharingWithPeer || agentSession != nil
+        }
     }
     @Published private(set) var connectionCode = ""
     @Published private(set) var directInvite = ""
@@ -461,8 +464,16 @@ final class LocalConnection: ObservableObject {
     }
     @Published private(set) var codePromptHostID: String?
     @Published private(set) var agentSession: AgentSession? {
-        didSet { updateAgentIndicator() }
+        didSet {
+            updateAgentIndicator()
+            KeepAwake.shared.inSession = isSharingWithPeer || agentSession != nil
+        }
     }
+    /// The next "Session closed" answers this Mac's own request to end the session, so the
+    /// person is at this Mac and the screen stays unlocked.
+    private var endingSessionHere = false
+    /// The person left while an agent was still working; lock once the agent leaves too.
+    private var lockAfterAgent = false
     /// The host arbiter's view of agent control: idle, active, paused or awaiting_human.
     @Published private(set) var agentControl = "idle" {
         didSet {
@@ -746,6 +757,8 @@ final class LocalConnection: ObservableObject {
             pendingPair = nil
             agentSession = nil
             agentControl = "idle"
+            endingSessionHere = false
+            lockAfterAgent = false
             hostPointer.release()
         }
         agentIndicator.onStop = { [weak self] in Task { await self?.sendHost("stop-agent") } }
@@ -776,6 +789,7 @@ final class LocalConnection: ObservableObject {
             hostPointer.release()
         case "Pair approved":
             endHostDesktop()
+            lockAfterAgent = false
             isSharingWithPeer = true
             pendingPair = nil
             hostNotice = ConnectionNotice(message: "远程协助已授权，控制端可查看与操作。")
@@ -784,6 +798,11 @@ final class LocalConnection: ObservableObject {
             isSharingWithPeer = false
             hostPointer.release()
             hostNotice = ConnectionNotice(message: "远程会话已结束。")
+            let endedHere = endingSessionHere
+            endingSessionHere = false
+            if !endedHere, ScreenLock.isEnabled {
+                if agentSession == nil { ScreenLock.lock() } else { lockAfterAgent = true }
+            }
         case "Pair declined", "Pair request ended":
             pendingPair = nil
             hostNotice = ConnectionNotice(message: "配对未完成，仍可使用当前验证码。")
@@ -804,6 +823,8 @@ final class LocalConnection: ObservableObject {
             agentControl = "idle"
             agentAllowances = []
             hostNotice = ConnectionNotice(message: "Agent 会话已结束。")
+            if lockAfterAgent, ScreenLock.isEnabled { ScreenLock.lock() }
+            lockAfterAgent = false
         case "Agent control: idle", "Agent control: active", "Agent control: paused",
              "Agent control: awaiting_human", "Agent control: awaiting_approval":
             agentControl = String(line.dropFirst("Agent control: ".count))
@@ -1072,6 +1093,7 @@ final class LocalConnection: ObservableObject {
     /// Ends the current remote session without turning sharing off, so another device can still
     /// connect with the code refreshed afterwards.
     func endRemoteSession() async {
+        if isSharingWithPeer { endingSessionHere = true }
         await sendHost("end-session")
     }
 
@@ -1130,6 +1152,7 @@ final class LocalConnection: ObservableObject {
     func forgetTrustedDevices() async {
         do {
             if let hostCommand {
+                if isSharingWithPeer { endingSessionHere = true }
                 try await hostCommand.send("forget-trusted")
             } else {
                 for file in [trustedDeviceFile, legacyTrustedDeviceFile]
