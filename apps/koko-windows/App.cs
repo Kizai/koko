@@ -30,6 +30,7 @@ namespace KoKo.WindowsApp
         public bool LockAfterSession { get; set; }
         public bool KeepAwake { get; set; }
         public bool KeepAwakeOnBattery { get; set; }
+        public bool AutoCheckUpdates { get; set; }
         public List<Device> History { get; set; }
         public List<Device> Favorites { get; set; }
         public LocalSettings()
@@ -39,6 +40,7 @@ namespace KoKo.WindowsApp
             HideCode = true;
             LockAfterSession = true;
             KeepAwake = true;
+            AutoCheckUpdates = true;
             History = new List<Device>();
             Favorites = new List<Device>();
         }
@@ -91,10 +93,16 @@ namespace KoKo.WindowsApp
         string deviceId = "", pairCode = "", customCode = "", invite = "";
         long pendingPair;
         int trusted;
+        WindowsRelease update;
+        bool checkingUpdate, installingUpdate;
+        DateTime lastUpdateCheck = DateTime.MinValue;
 
         [STAThread]
         static void Main()
         {
+            Updates.WaitForPrevious();
+            if (Updates.FinishFolderUpdate(message => MessageBox.Show(message, "KoKo 更新未完成", MessageBoxButton.OK, MessageBoxImage.Warning)))
+                return;
             var desktop = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             bool first;
             using (var mutex = new Mutex(true, @"Local\KoKo.Windows." + Environment.UserName, out first))
@@ -104,6 +112,7 @@ namespace KoKo.WindowsApp
                     MessageBox.Show("KoKo 已运行。请从任务栏或系统托盘打开窗口。", "KoKo");
                     return;
                 }
+                Updates.CleanUp();
                 try
                 {
                     var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".koko");
@@ -205,6 +214,18 @@ namespace KoKo.WindowsApp
             BindSetting("LockAfterSession", settings.LockAfterSession, value => settings.LockAfterSession = value);
             BindSetting("KeepAwake", settings.KeepAwake, value => settings.KeepAwake = value);
             BindSetting("KeepAwakeOnBattery", settings.KeepAwakeOnBattery, value => settings.KeepAwakeOnBattery = value);
+            BindSetting("AutoUpdateCheck", settings.AutoCheckUpdates, value => settings.AutoCheckUpdates = value);
+            At<Image>("AboutLogo").Source = window.Icon;
+            Label("AboutVersion", (Updates.Installed == null ? "开发版本" : "版本 " + Updates.Installed.ToString(3))
+                + " · Windows x64 · " + (Updates.PortablePath == null ? "解压版" : "单文件便携版"));
+            Bind("UpdateCheck", async () => await CheckForUpdate(true));
+            Bind("UpdateInstall", async () => await InstallUpdate());
+            Bind("UpdateNotes", () => { if (update != null) OpenPage(update.Page); });
+            Bind("AboutHome", () => OpenPage(Updates.Repository));
+            Bind("AboutReleases", () => OpenProjectPage("releases"));
+            Bind("AboutIssues", () => OpenProjectPage("issues"));
+            Bind("AboutLicense", () => OpenBundledText("LICENSE"));
+            Bind("AboutNotices", () => OpenBundledText("FDK-AAC-NOTICE.txt"));
             BindSetting("HideCodeSetting", settings.HideCode, value => { settings.HideCode = value; revealCode = !value; ShowCode(); });
             Bind("ForgetTrusted", async () => {
                 if (MessageBox.Show(window, "清除后会结束当前共享会话，下次连接需要重新确认。", "清除信任", MessageBoxButton.OKCancel) == MessageBoxResult.OK)
@@ -225,7 +246,7 @@ namespace KoKo.WindowsApp
             tray = new Forms.NotifyIcon { Text = "KoKo", Icon = trayIcon };
             tray.ContextMenuStrip = new TrayMenu(ShowWindow,
                 () => !closing && (settings.AllowAssistance || host != null || pairing != null || remote != null),
-                async () => await LockSharing(), () => OpenProjectPage("issues"), () => OpenProjectPage("releases"),
+                async () => await LockSharing(), () => OpenProjectPage("issues"), async () => { ShowAbout(); await CheckForUpdate(true); },
                 () => window.Dispatcher.InvokeAsync(() => { exitRequested = true; window.Close(); }));
             tray.DoubleClick += (sender, args) => ShowWindow();
         }
@@ -239,6 +260,8 @@ namespace KoKo.WindowsApp
             {
                 while (!closing)
                 {
+                    if (settings.AutoCheckUpdates && DateTime.UtcNow - lastUpdateCheck >= TimeSpan.FromHours(24))
+                        await CheckForUpdate(false);
                     await Task.Delay(TimeSpan.FromSeconds(8), lifetime.Token);
                     if (window.IsVisible) await Discover(true);
                 }
@@ -277,10 +300,111 @@ namespace KoKo.WindowsApp
             else ShowWindow();
         }
 
-        void OpenProjectPage(string page)
+        void OpenProjectPage(string page) { OpenPage(Updates.Repository + "/" + page); }
+
+        void OpenPage(string address)
         {
-            try { Process.Start(new ProcessStartInfo("https://github.com/Kizai/koko/" + page) { UseShellExecute = true }); }
+            try { Process.Start(new ProcessStartInfo(address) { UseShellExecute = true }); }
             catch (Win32Exception error) { MessageBox.Show("无法打开默认浏览器。" + error.Message, "KoKo"); }
+        }
+
+        void OpenBundledText(string file)
+        {
+            var path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, file);
+            if (!File.Exists(path)) { Label("UpdateStatus", "没有找到 " + file + "。"); return; }
+            try { Process.Start(new ProcessStartInfo("notepad.exe", "\"" + path + "\"") { UseShellExecute = true }); }
+            catch (Win32Exception error) { Label("UpdateStatus", "无法打开 " + file + "。" + error.Message); }
+        }
+
+        void ShowAbout()
+        {
+            ShowWindow();
+            Navigate(Page.Settings);
+            At<TabControl>("SettingsTabs").SelectedItem = At<TabItem>("AboutTab");
+        }
+
+        /// A manual check reports every outcome; the daily check only mentions a new version.
+        async Task CheckForUpdate(bool manual)
+        {
+            if (checkingUpdate || installingUpdate) return;
+            checkingUpdate = true;
+            lastUpdateCheck = DateTime.UtcNow;
+            Enabled("UpdateCheck", false);
+            if (manual) Label("UpdateStatus", "正在检查 GitHub 发布页…");
+            try
+            {
+                update = await Updates.Newest();
+                if (update == null) Label("UpdateStatus", "当前已是最新版本。");
+                else
+                {
+                    Label("UpdateStatus", "有新版本 " + update.Text + "。更新会下载约几十 MB，校验通过后自动重启 KoKo。");
+                    if (!manual) Label("Status", "发现 KoKo " + update.Text + "，可在「设置 → 关于」中更新。");
+                }
+            }
+            catch (UpdateException error) { if (manual) Label("UpdateStatus", error.Message); }
+            finally
+            {
+                checkingUpdate = false;
+                Enabled("UpdateCheck", true);
+                ShowUpdate();
+            }
+        }
+
+        void ShowUpdate()
+        {
+            var available = update != null;
+            Visible("UpdateInstall", available);
+            Visible("UpdateNotes", available);
+            Visible("UpdateNotesPanel", available && update.Notes.Length != 0);
+            if (!available) return;
+            At<Button>("UpdateInstall").Content = "更新到 " + update.Text;
+            Label("UpdateNotesText", update.Notes);
+        }
+
+        /// Downloads and checks the package, then hands over to the new version and quits. A
+        /// portable copy replaces its executable; an unpacked copy lets the new KoKo.exe copy itself
+        /// over this folder once this one has exited.
+        async Task InstallUpdate()
+        {
+            var release = update;
+            if (release == null || installingUpdate || checkingUpdate) return;
+            if ((remote != null || At<Button>("EndSession").IsEnabled)
+                && MessageBox.Show(window, "更新会断开当前的远程会话，安装后 KoKo 会自动重新启动。", "更新 KoKo", MessageBoxButton.OKCancel) != MessageBoxResult.OK)
+                return;
+            installingUpdate = true;
+            Enabled("UpdateCheck", false);
+            Enabled("UpdateInstall", false);
+            var bar = At<ProgressBar>("UpdateProgress");
+            bar.Value = 0;
+            Visible("UpdateProgress", true);
+            var portable = Updates.PortablePath;
+            try
+            {
+                Label("UpdateStatus", "正在下载 KoKo " + release.Text + "…");
+                var file = await Updates.Download(release, portable != null, new Progress<double>(value => bar.Value = value));
+                Label("UpdateStatus", "校验通过，正在安装…");
+                if (portable != null)
+                {
+                    Updates.ReplacePortable(file, portable);
+                    Updates.StartAfterExit(portable, null);
+                }
+                else
+                {
+                    var files = await Task.Run(() => Updates.Unpack(file));
+                    Updates.StartAfterExit(Path.Combine(files, "KoKo.exe"), AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar));
+                }
+                exitRequested = true;
+                window.Close();
+                return;
+            }
+            catch (UpdateException error) { Label("UpdateStatus", error.Message); }
+            catch (UnauthorizedAccessException error) { Label("UpdateStatus", "没有权限写入 KoKo 所在位置，请从发布页手动下载。" + error.Message); }
+            catch (IOException error) { Label("UpdateStatus", "无法写入更新文件。" + error.Message); }
+            catch (Win32Exception error) { Label("UpdateStatus", "无法启动新版本。" + error.Message); }
+            installingUpdate = false;
+            Enabled("UpdateCheck", true);
+            Enabled("UpdateInstall", true);
+            Visible("UpdateProgress", false);
         }
 
         async void Close(object sender, CancelEventArgs args)

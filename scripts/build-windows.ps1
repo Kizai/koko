@@ -67,6 +67,9 @@ try {
         -p koko-host-windows -p koko-daemon -p koko-agent --bin koko-host --bin koko-daemon --bin koko-agent
     if ($LASTEXITCODE -ne 0) { throw "KoKo Windows build failed ($LASTEXITCODE)" }
 
+    $metadata = cargo metadata --locked --no-deps --format-version 1
+    if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed ($LASTEXITCODE)" }
+    $version = ($metadata | ConvertFrom-Json).packages[0].version
     $binDir = Join-Path $buildDir "$target/release"
     $framework = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319'
     $wpf = Join-Path $framework 'WPF'
@@ -93,11 +96,20 @@ try {
     $logo = Join-Path $repoRoot 'docs/assets/koko-logo.png'
     $icon = Join-Path $appBuild 'KoKo.ico'
     New-KokoWindowsIcon $logo $icon
-    $references = @('System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Security.dll', 'System.Windows.Forms.dll', 'System.Web.Extensions.dll', 'System.Xaml.dll') |
+    # The in-app updater compares this version with the vMAJOR.MINOR.PATCH release tags.
+    $versionSource = Join-Path $appBuild 'Version.cs'
+    Set-Content -LiteralPath $versionSource -Encoding UTF8 -Value @(
+        'using System.Reflection;'
+        "[assembly: AssemblyVersion(""$version.0"")]"
+        "[assembly: AssemblyFileVersion(""$version.0"")]"
+        "[assembly: AssemblyInformationalVersion(""$version"")]"
+    )
+    $references = @('System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Security.dll', 'System.Windows.Forms.dll', 'System.Web.Extensions.dll', 'System.Xaml.dll',
+        'System.IO.Compression.dll', 'System.IO.Compression.FileSystem.dll') |
         ForEach-Object { '/reference:' + (Join-Path $framework $_) }
     $references += @('WindowsBase.dll', 'PresentationCore.dll', 'PresentationFramework.dll', 'UIAutomationTypes.dll') |
         ForEach-Object { '/reference:' + (Join-Path $wpf $_) }
-    $sources = Get-ChildItem -LiteralPath $appDir -Filter '*.cs' -File | Select-Object -ExpandProperty FullName
+    $sources = @(Get-ChildItem -LiteralPath $appDir -Filter '*.cs' -File | Select-Object -ExpandProperty FullName) + $versionSource
     & (Join-Path $framework 'csc.exe') /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ /codepage:65001 `
         "/out:$app" "/win32manifest:$appDir\KoKo.manifest" "/win32icon:$icon" "/resource:$appDir\MainWindow.xaml,MainWindow.xaml" `
         "/resource:$appDir\RemoteSession.xaml,RemoteSession.xaml" "/resource:$logo,KokoLogo.png" "/resource:$icon,KoKo.ico" `
@@ -122,9 +134,17 @@ try {
     & (Join-Path $framework 'csc.exe') /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ /codepage:65001 `
         "/out:$portable" "/win32manifest:$appDir\KoKo.manifest" "/win32icon:$icon" "/resource:$archive,KoKo.zip" `
         /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /reference:System.Windows.Forms.dll `
-        (Join-Path $PSScriptRoot 'windows-portable/Launcher.cs')
+        (Join-Path $PSScriptRoot 'windows-portable/Launcher.cs') $versionSource
     if ($LASTEXITCODE -ne 0) { throw "KoKo portable launcher build failed ($LASTEXITCODE)" }
     Write-Output $portable
+    # Upload this file with both packages: the in-app updater installs only downloads that match it.
+    $checksums = Join-Path $buildDir 'SHA256SUMS.txt'
+    $lines = foreach ($file in @($archive, $portable)) {
+        $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash  $(Split-Path -Leaf $file)"
+    }
+    [IO.File]::WriteAllText($checksums, (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+    Write-Output $checksums
 }
 finally {
     $env:RUSTFLAGS = $previousRustFlags

@@ -382,7 +382,7 @@
                     </Border>
                 </StackPanel>
                 <StackPanel x:Name="SettingsPage" Visibility="Collapsed">
-                    <TabControl BorderThickness="0" Background="Transparent" ItemContainerStyle="{StaticResource SettingsTab}" AutomationProperties.Name="设置分类">
+                    <TabControl x:Name="SettingsTabs" BorderThickness="0" Background="Transparent" ItemContainerStyle="{StaticResource SettingsTab}" AutomationProperties.Name="设置分类">
                         <TabItem Header="常规">
                             <StackPanel Margin="0,12,0,0">
                                 <Border Style="{StaticResource SettingRow}"><DockPanel>
@@ -435,6 +435,49 @@
                                     <Button x:Name="SettingsRefresh" Content="刷新设备" DockPanel.Dock="Right" Margin="0" />
                                     <StackPanel><TextBlock Text="局域网发现" FontWeight="SemiBold" /><TextBlock Text="查找局域网内正在共享的 KoKo 设备。" Style="{StaticResource Caption}" Margin="0,4,10,0" TextWrapping="Wrap" /></StackPanel>
                                 </DockPanel></Border>
+                            </StackPanel>
+                        </TabItem>
+                        <TabItem x:Name="AboutTab" Header="关于">
+                            <StackPanel Margin="0,12,0,0">
+                                <Border Style="{StaticResource Card}"><DockPanel>
+                                    <Image x:Name="AboutLogo" Width="56" Height="56" DockPanel.Dock="Left" VerticalAlignment="Top" Margin="0,0,16,0" AutomationProperties.Name="KoKo 图标" />
+                                    <StackPanel>
+                                        <TextBlock Text="KoKo" FontSize="20" FontWeight="SemiBold" />
+                                        <TextBlock x:Name="AboutVersion" Text="开发版本" Style="{StaticResource Caption}" Margin="0,2,0,0" />
+                                        <TextBlock Text="点对点远程桌面，只走局域网和 Tailscale、ZeroTier 等组网，不经过公网中继。" Margin="0,10,0,0" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </DockPanel></Border>
+                                <Border Style="{StaticResource SettingRow}"><StackPanel>
+                                    <DockPanel>
+                                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Button x:Name="UpdateNotes" Content="发布说明" Style="{StaticResource Quiet}" Margin="0,0,8,0" Visibility="Collapsed" />
+                                            <Button x:Name="UpdateCheck" Content="检查更新" Margin="0" />
+                                            <Button x:Name="UpdateInstall" Content="更新" Style="{StaticResource Primary}" Margin="8,0,0,0" Visibility="Collapsed" />
+                                        </StackPanel>
+                                        <StackPanel><TextBlock Text="软件更新" FontWeight="SemiBold" /><TextBlock x:Name="UpdateStatus" Text="从 GitHub 发布页检查新版本。" Style="{StaticResource Caption}" Margin="0,4,10,0" TextWrapping="Wrap" /></StackPanel>
+                                    </DockPanel>
+                                    <ProgressBar x:Name="UpdateProgress" Height="6" Maximum="1" Margin="0,12,0,0" Foreground="{StaticResource Accent}" BorderThickness="0" Visibility="Collapsed" AutomationProperties.Name="更新下载进度" />
+                                    <Border x:Name="UpdateNotesPanel" Background="#F6F7FB" CornerRadius="8" Padding="12,10" Margin="0,12,0,0" Visibility="Collapsed">
+                                        <ScrollViewer MaxHeight="180" VerticalScrollBarVisibility="Auto">
+                                            <TextBlock x:Name="UpdateNotesText" TextWrapping="Wrap" />
+                                        </ScrollViewer>
+                                    </Border>
+                                </StackPanel></Border>
+                                <Border Style="{StaticResource SettingRow}"><DockPanel>
+                                    <CheckBox x:Name="AutoUpdateCheck" Style="{StaticResource SharingSwitch}" DockPanel.Dock="Right" VerticalAlignment="Center" AutomationProperties.Name="自动检查更新" />
+                                    <StackPanel><TextBlock Text="自动检查更新" FontWeight="SemiBold" /><TextBlock Text="启动时和之后每 24 小时检查一次 GitHub 发布页。有新版本时在状态栏提示，不会自动下载。" Style="{StaticResource Caption}" Margin="0,4,10,0" TextWrapping="Wrap" /></StackPanel>
+                                </DockPanel></Border>
+                                <Border Style="{StaticResource SettingRow}"><StackPanel>
+                                    <TextBlock Text="安装包校验" FontWeight="SemiBold" />
+                                    <TextBlock Text="Windows 安装包没有代码签名。应用内更新会先核对发布页 SHA256SUMS.txt 中的 SHA-256，不一致就不安装。手动下载时可在 PowerShell 用 Get-FileHash 自行核对。" Style="{StaticResource Caption}" Margin="0,4,10,0" TextWrapping="Wrap" />
+                                </StackPanel></Border>
+                                <WrapPanel Margin="0,4,0,0">
+                                    <Button x:Name="AboutHome" Content="项目主页" Style="{StaticResource Quiet}" Margin="0,0,8,0" />
+                                    <Button x:Name="AboutReleases" Content="所有版本" Style="{StaticResource Quiet}" Margin="0,0,8,0" />
+                                    <Button x:Name="AboutIssues" Content="问题反馈" Style="{StaticResource Quiet}" Margin="0,0,8,0" />
+                                    <Button x:Name="AboutLicense" Content="开源许可 GPL-3.0" Style="{StaticResource Quiet}" Margin="0,0,8,0" />
+                                    <Button x:Name="AboutNotices" Content="第三方声明" Style="{StaticResource Quiet}" Margin="0" />
+                                </WrapPanel>
                             </StackPanel>
                         </TabItem>
                     </TabControl>

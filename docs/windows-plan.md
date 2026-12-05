@@ -253,7 +253,7 @@ Windows 图形版已接入 1.4 的剪贴板文件流。Win32 键鼠执行器触�
 | 2.3 视频显示 | Windows 控制端优先验证使用 Media Foundation 和 D3D11 接收 `remote-video`，沿用现有帧反馈和独立音频流。验证硬解、渲染与同步后接入窗口 | Windows 控制 Mac 达到 1080p60，延迟与 Mac 互控相近 |
 | 2.4 控制端输入 | 远控窗口获得焦点时安装低级键盘钩子，截获 Win 键、Alt+Tab 等系统组合键。Windows 虚拟键码映射为 Mac 键码，`source_os=windows`。鼠标坐标归一化到 0–9999。移植 Swift 的键鼠事件队列合并逻辑。远控时关闭本机 IME，让按键原样发给被控端，由被控端的输入法处理 | Windows 控制 Mac：快捷键映射、中文输入、拖拽都正确 |
 | 2.5 剪贴板与发送 | 控制端的 ⌘C / ⌘V 流程改用 Ctrl+C / Ctrl+V；被控时拖拽文件弹出发送浮窗 | 与 macOS 功能对齐 |
-| 2.6 安装与更新 | `scripts/build-windows.ps1` 已可生成图形版便携 ZIP。后续提供签名安装包、专用网络防火墙规则和应用内更新 | 全新的 Windows 机器上安装后无需手动放行防火墙；能从旧版本应用内升级 |
+| 2.6 安装与更新 | `scripts/build-windows.ps1` 已可生成单文件便携版、便携 ZIP 和 `SHA256SUMS.txt`。「设置 → 关于」已支持从 GitHub 发布页检查更新，按 SHA-256 校验后替换便携版或解压目录并重启（[关于与更新](./windows-portable.md#关于与更新)）。后续提供安装包、专用网络防火墙规则和 CI 构建来源证明 | 全新的 Windows 机器上安装后无需手动放行防火墙；能从旧版本应用内升级 |
 
 阶段 2 的总验收：Windows↔Mac 双向控制、Windows↔Windows 互控都通过人工远控清单。
 

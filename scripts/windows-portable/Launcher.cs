@@ -19,11 +19,14 @@ internal static class Launcher
             string cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "KoKo", "Portable");
             string directory = Prepare(cache);
-            using (Process.Start(new ProcessStartInfo(Path.Combine(directory, "KoKo.exe"))
+            var start = new ProcessStartInfo(Path.Combine(directory, "KoKo.exe"))
             {
                 WorkingDirectory = directory,
                 UseShellExecute = false
-            })) { }
+            };
+            // Tells KoKo which file to replace when it installs an update; this launcher exits next.
+            start.EnvironmentVariables["KOKO_PORTABLE_EXE"] = Assembly.GetExecutingAssembly().Location;
+            using (Process.Start(start)) { }
             return 0;
         }
         catch (Exception error)
