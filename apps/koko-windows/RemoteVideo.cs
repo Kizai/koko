@@ -25,6 +25,7 @@ namespace KoKo.WindowsApp
         [DllImport("KoKo.Video.dll")] static extern int koko_paint(IntPtr decoder);
 
         public volatile string Codec, Encoder, Capture, Decoder, Local, Peer, Loss;
+        public bool Feedback = true;
         public volatile int Bitrate, FirstFrameMs = -1, Rtt = -1, Direct = -1;
         public long Frames, Bytes, DecodedFrames, DecodeTicks;
         readonly int width, height, fps;
@@ -107,7 +108,7 @@ namespace KoKo.WindowsApp
                 if (hevc) koko_close(probe);
             }
             token.ThrowIfCancellationRequested();
-            var settings = new { action = "video", display, edge, quality, fps, feedback = true, audio = false, hevc, chroma444 = false, cursor };
+            var settings = new { action = "video", display, edge, quality, fps, feedback = Feedback, audio = false, hevc, chroma444 = false, cursor };
             using (var helper = new Helper("koko-agent", "remote-video-stats", key, host, address, Wire.Write(settings)))
             using (var stopTimeout = new Timer(_ => helper.Interrupt(), null, Timeout.Infinite, Timeout.Infinite))
             using (token.Register(() => {

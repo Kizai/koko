@@ -25,6 +25,8 @@ tests = Path(__file__).resolve().parent
 build = Path(sys.argv[1]).resolve()
 legacy = "--legacy-host" in sys.argv[2:]
 weak = "--weak" in sys.argv[2:]
+interrupted = "--interrupted" in sys.argv[2:]
+preview_recovery = "--preview-recovery" in sys.argv[2:]
 be = struct.Struct(">I")
 
 
@@ -64,7 +66,7 @@ for n in range(16):
     predicted.append(units([nal(0x41, raw)]))
 
 
-def stream_video(endpoint, request):
+def stream_video(endpoint, request, frame_limit=None):
     fps = request["fps"]
     with open(endpoint, "r+b", buffering=0) as pipe:
         if request["display"] == 8:
@@ -74,7 +76,7 @@ def stream_video(endpoint, request):
         start = time.perf_counter()
         handle = ctypes.c_void_p(msvcrt.get_osfhandle(pipe.fileno()))
         available = ctypes.c_ulong()
-        for index in range(1, fps * 90):
+        for index in range(1, frame_limit or fps * 90):
             pts = start + index / fps
             time.sleep(max(0, pts - time.perf_counter()))
             if index % (fps // 10) == 1:
@@ -85,6 +87,16 @@ def stream_video(endpoint, request):
 
 
 audio_acks = []
+
+
+def empty_stream(endpoint):
+    with open(endpoint, "r+b", buffering=0):
+        pass
+
+
+def failed_video(endpoint):
+    with open(endpoint, "r+b", buffering=0) as pipe:
+        pipe.write(record(3, b"capture_failed"))
 
 
 def stream_audio(endpoint, fixture):
@@ -98,7 +110,7 @@ def stream_audio(endpoint, fixture):
             cookie = header[15:]
             descriptor = bytes([3,20+len(cookie),0,1,0,4,15+len(cookie)]) + bytes(13) + bytes([5,len(cookie)]) + cookie
             header = header[:15] + descriptor
-        if timed and not legacy:
+        if timed and not legacy and not interrupted:
             pipe.write(record(10, b'{"audioFeedback":true}'))
         pipe.write(be.pack(len(header)) + header)
         handle = ctypes.c_void_p(msvcrt.get_osfhandle(pipe.fileno()))
@@ -186,12 +198,24 @@ with TemporaryDirectory(dir=build, prefix="av-check-") as temp:
                 result = dict(status="image", format="jpeg", image=jpeg, width=960, height=540)
             elif action == "video":
                 video_requests.append((request["display"],request["fps"]))
-                start_writer(stream_video, request["video_socket"], request)
+                if preview_recovery and len(video_requests) <= 3:
+                    start_writer(failed_video, request["video_socket"])
+                elif interrupted and len(video_requests) == 1:
+                    assert request.get("feedback")
+                    start_writer(empty_stream, request["video_socket"])
+                else:
+                    if interrupted:
+                        assert not request.get("feedback")
+                    limit = 2 * request["fps"] if interrupted and len(video_requests) == 2 else None
+                    start_writer(stream_video, request["video_socket"], request, limit)
             elif action == "audio":
-                assert request.get("timestamps") is True
-                aot = 2 if audio_requests else 39
-                audio_requests.append(aot)
-                start_writer(stream_audio, request["video_socket"],folder/f"{aot}.audio")
+                if interrupted and request.get("feedback"):
+                    start_writer(empty_stream, request["video_socket"])
+                else:
+                    assert bool(request.get("timestamps")) == (not interrupted)
+                    aot = 2 if audio_requests else 39
+                    audio_requests.append(aot)
+                    start_writer(stream_audio, request["video_socket"],folder/f"{aot}.audio")
             host.stdin.write(f"desktop-reply {serial} " + json.dumps(result) + "\n")
             host.stdin.flush()
     try:
@@ -204,15 +228,16 @@ with TemporaryDirectory(dir=build, prefix="av-check-") as temp:
         context = WeakLink(int(address.rsplit(":", 1)[1])) if weak else nullcontext()
         with context as link:
             subprocess.run([viewer,key,peer["host_id"],link.address if weak else address,
-                            "weak" if weak else "lan"],check=True,timeout=150)
-        if legacy:
+                            "weak" if weak else "preview-recovery" if preview_recovery else "lan"],check=True,timeout=150)
+        if legacy or interrupted:
             assert not audio_acks, "Legacy sender received unexpected feedback"
         else:
             assert len(audio_acks) > 100 and audio_acks == sorted(set(audio_acks)), len(audio_acks)
         if weak:
             print(f"Shaped UDP forwarded {link.bytes} downlink bytes, dropped {link.drops}/{link.packets} datagrams")
             assert link.bytes > 1_000_000 and link.drops > 20
-        assert video_requests == [(7,120),(8,120),(8,165)], video_requests
+        expected = [(7,120)] * (4 if preview_recovery else 3 if interrupted else 1) + [(8,120),(8,165)]
+        assert video_requests == expected, video_requests
         assert audio_requests == [39,2], audio_requests
     finally:
         host.stdin.close()

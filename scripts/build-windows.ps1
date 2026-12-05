@@ -118,6 +118,13 @@ try {
     )
     Compress-Archive -LiteralPath $files -DestinationPath $archive -Force
     Write-Output $archive
+    $portable = Join-Path $buildDir 'KoKo-Portable-Windows-x64.exe'
+    & (Join-Path $framework 'csc.exe') /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ /codepage:65001 `
+        "/out:$portable" "/win32manifest:$appDir\KoKo.manifest" "/win32icon:$icon" "/resource:$archive,KoKo.zip" `
+        /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /reference:System.Windows.Forms.dll `
+        (Join-Path $PSScriptRoot 'windows-portable/Launcher.cs')
+    if ($LASTEXITCODE -ne 0) { throw "KoKo portable launcher build failed ($LASTEXITCODE)" }
+    Write-Output $portable
 }
 finally {
     $env:RUSTFLAGS = $previousRustFlags

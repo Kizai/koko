@@ -96,6 +96,9 @@ pub(super) async fn receive(client: &RemoteClient) -> Result<(), Box<dyn Error>>
     });
     let mut output = io::stdout().lock();
     let mut playback = Playback::default();
+    // Hosts predating feedback require EOF after the request JSON. Retry only an
+    // empty subscription, never a host error record or a stream already in use.
+    let mut try_legacy = true;
     let mut bytes = vec![0; audio::MAX_RECORD + 32];
     loop {
         // Keep the in-progress ordered read alive across datagrams, even when only
@@ -127,8 +130,20 @@ pub(super) async fn receive(client: &RemoteClient) -> Result<(), Box<dyn Error>>
             }
         };
         let Some(size) = size else {
+            if try_legacy {
+                try_legacy = false;
+                recv = client
+                    .open_command(&RemoteCommand::Audio {
+                        timestamps: false,
+                        feedback: false,
+                        datagrams: false,
+                    })
+                    .await?;
+                continue;
+            }
             break;
         };
+        try_legacy = false;
         let body = &bytes[..size];
         match body[0] {
             audio::RELIABLE_PACKET => {

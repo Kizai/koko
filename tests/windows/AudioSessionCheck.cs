@@ -37,6 +37,8 @@ class AudioSessionCheck
         var elapsed = Stopwatch.StartNew();
         var readings = new List<double>();
         var picture = (Image)grid.FindName("Picture");
+        object jpegSurface = null;
+        int sameSurfaceSamples = 0;
         var switchWatch = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(10) };
         var switchClock = new Stopwatch();
         bool previewSeen = false, fullSeen = false;
@@ -64,6 +66,15 @@ class AudioSessionCheck
         };
         sampleTimer.Start();
         timer.Tick += async (sender, ev) => {
+            if (args[3] == "preview-recovery" && stage == 0) {
+                if (field("Codec") == "JPEG") {
+                    if (jpegSurface != null && !ReferenceEquals(jpegSurface, picture.Source))
+                        throw new Exception("JPEG surface was replaced between preview frames");
+                    jpegSurface = picture.Source;
+                    sameSurfaceSamples++;
+                } else if (field("Codec") == "H.264" && sameSurfaceSamples < 2)
+                    throw new Exception("Missing continuous JPEG preview before recovery");
+            }
             string sound = field("SoundInfo");
             bool ready = stage == 0 ? sound == "已静音" : sound.StartsWith(stage == 3 ? "AAC-LC" : "AAC-ELD");
             double fps;

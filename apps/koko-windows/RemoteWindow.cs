@@ -361,6 +361,8 @@ namespace KoKo.WindowsApp
                 At<TextBlock>("ClientOS").Text = "Windows " + (os.Build >= 22000 ? "11" : "10") + " · " + os.Build + " · x64";
                 flush.Start();
                 var refresh = Stopwatch.StartNew();
+                WriteableBitmap previewBitmap = null;
+                byte[] previewPixels = null;
                 while (!cancel.IsCancellationRequested)
                 {
                     var display = Selected;
@@ -377,6 +379,8 @@ namespace KoKo.WindowsApp
                         await Task.Delay(700, cancel.Token);
                         continue;
                     }
+                    if (supportsVideo && videoAttempt >= 3 && previewRetry.ElapsedMilliseconds >= 15000)
+                        videoAttempt = 0;
                     if (supportsVideo && videoAttempt < 3)
                     {
                         if (previewDisplay == display.Id) {
@@ -385,20 +389,30 @@ namespace KoKo.WindowsApp
                             continue;
                         }
                         await PollVideo(display);
-                        continue;
+                        if (!previewRetry.IsRunning || showingVideo || Selected != display || ending) continue;
                     }
                     var generation = videoGeneration;
                     var stopwatch = Stopwatch.StartNew();
-                    var frame = await frames.Request(new { action = "capture", display = display.Id, edge = Math.Min(4096, Edge(display)), quality, format = "jpeg", cursor = includeHostCursor });
-                    if (generation != videoGeneration || ending) continue;
+                    int previewEdge = supportsVideo ? Math.Min(1600, Edge(display)) : Edge(display);
+                    var frame = await frames.Request(new { action = "capture", display = display.Id, edge = previewEdge, quality = supportsVideo ? Math.Min(quality, 65) : quality, format = "jpeg", cursor = includeHostCursor });
+                    if (generation != videoGeneration || showingVideo || ending) continue;
                     UpdateNetwork(frame, stopwatch.ElapsedMilliseconds);
                     if (frame.Text("status") == "image")
                     {
                         var encoded = Convert.FromBase64String(frame.Text("image"));
                         var bitmap = await Decode(encoded);
-                        if (generation == videoGeneration && !ending)
+                        if (generation == videoGeneration && !showingVideo && !ending)
                         {
-                            image.Source = bitmap;
+                            int w = bitmap.PixelWidth, h = bitmap.PixelHeight;
+                            int stride = (w * bitmap.Format.BitsPerPixel + 7) / 8;
+                            if (previewBitmap == null || previewBitmap.PixelWidth != w || previewBitmap.PixelHeight != h || previewBitmap.Format != bitmap.Format) {
+                                previewBitmap = new WriteableBitmap(w, h, 96, 96, bitmap.Format, bitmap.Palette);
+                                previewPixels = new byte[checked(stride * h)];
+                            }
+                            await Task.Run(() => bitmap.CopyPixels(previewPixels, stride, 0));
+                            if (generation != videoGeneration || showingVideo || ending) continue;
+                            previewBitmap.WritePixels(new Int32Rect(0, 0, w, h), previewPixels, stride, 0);
+                            if (image.Source != previewBitmap) image.Source = previewBitmap;
                             pictureDisplay = display.Id;
                             soundReady = true;
                             UpdateSound();

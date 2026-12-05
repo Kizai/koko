@@ -14,6 +14,10 @@ namespace KoKo.WindowsApp
     sealed partial class RemoteWindow
     {
         bool supportsVideo;
+        bool videoFeedback = true, showingVideo;
+        readonly Stopwatch previewRetry = new Stopwatch();
+        D3DImage gpuImage;
+        WriteableBitmap videoBitmap;
         uint? pictureDisplay, previewDisplay;
         int maxVideoEdge = 4096, videoGeneration, videoAttempt;
         RemoteVideo video;
@@ -43,6 +47,7 @@ namespace KoKo.WindowsApp
 
         void StopVideo()
         {
+            showingVideo = false;
             videoGeneration++;
             if (videoChanged != null) { videoChanged.TrySetResult(true); videoChanged = null; }
             if (videoCancel != null)
@@ -58,6 +63,7 @@ namespace KoKo.WindowsApp
         {
             StopVideo();
             videoAttempt = 0; videoFailure = null;
+            previewRetry.Reset();
             ResetStats();
             UpdateSourceSize();
         }
@@ -119,10 +125,8 @@ namespace KoKo.WindowsApp
             double scale = Math.Min(1.0, edge / (double)Math.Max(display.Width, display.Height));
             int width = Math.Max(2, (int)(display.Width * scale) & ~1);
             int height = Math.Max(2, (int)(display.Height * scale) & ~1);
-            WriteableBitmap bitmap = null;
             // Pixels belong to the MF decoder until the next read. Synchronous dispatch
             // bounds presentation to one pending frame and releases the native buffer promptly.
-            D3DImage gpuImage = null;
             int lastWidth = 0, lastHeight = 0;
             var stream = new RemoteVideo(width, height, fps, (pixels, w, h, sharedDecoder) =>
                 Dispatcher.Invoke(new Action(() => {
@@ -140,13 +144,14 @@ namespace KoKo.WindowsApp
                     }
                     else
                     {
-                        if (bitmap == null || bitmap.PixelWidth != w || bitmap.PixelHeight != h)
-                            bitmap = new WriteableBitmap(w, h, 96, 96, PixelFormats.Bgr32, null);
-                        bitmap.WritePixels(new Int32Rect(0, 0, w, h), pixels, checked(w * h * 4), w * 4);
-                        if (image.Source != bitmap) image.Source = bitmap;
+                        if (videoBitmap == null || videoBitmap.PixelWidth != w || videoBitmap.PixelHeight != h)
+                            videoBitmap = new WriteableBitmap(w, h, 96, 96, PixelFormats.Bgr32, null);
+                        videoBitmap.WritePixels(new Int32Rect(0, 0, w, h), pixels, checked(w * h * 4), w * 4);
+                        if (image.Source != videoBitmap) image.Source = videoBitmap;
                     }
                     if (lastWidth != w || lastHeight != h)
                     {
+                        showingVideo = true;
                         pictureDisplay = display.Id;
                         lastWidth = w; lastHeight = h;
                         string size = w + " × " + h;
@@ -154,6 +159,7 @@ namespace KoKo.WindowsApp
                         info.Text = size + "  ·  视频流  ·  目标 " + fps + " fps";
                     }
                 }), DispatcherPriority.Render));
+            stream.Feedback = videoFeedback;
             video = stream;
             videoCancel = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
             videoChanged = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -165,8 +171,19 @@ namespace KoKo.WindowsApp
             info.Text = image.Source != null && pictureDisplay == null ? "正在切换到 " + display.Name :
                 "正在接收视频 · " + fps + " fps";
             receiver = Task.Run(() => {
-                try { stream.Receive(key, hostId, address, display.Id, edge, requestedQuality, hevc, gpu, sharedSurface, includeHostCursor, token); return null; }
-                catch (Exception error) { return error.Message; }
+                while (!token.IsCancellationRequested) {
+                    try {
+                        stream.Receive(key, hostId, address, display.Id, edge, requestedQuality, hevc, gpu, sharedSurface, includeHostCursor, token);
+                        return null;
+                    } catch (System.IO.EndOfStreamException) {
+                        if (!stream.Feedback || stream.Codec != null) return null;
+                        // Retry an empty duplex subscription with the same codec and
+                        // dimensions, using a request stream closed after the JSON.
+                        stream.Feedback = false;
+                    }
+                    catch (Exception error) { return error.Message; }
+                }
+                return null;
             });
         }
 
@@ -175,14 +192,28 @@ namespace KoKo.WindowsApp
             if (receiver == null) StartVideo(display);
             if (receiver.IsCompleted)
             {
-                videoFailure = await receiver ?? "视频通道已关闭";
+                string failure = await receiver;
+                // A clean EOF after presentation is a transport/host closure. Keep
+                // the known working decoder and the last picture on resubscription.
+                bool resume = failure == null && video.FirstFrameMs >= 0;
+                if (resume) videoFeedback = video.Feedback;
+                videoFailure = failure ?? "视频通道已关闭";
                 StopVideo();
-                videoAttempt++;
+                if (!resume) videoAttempt++;
+                if (videoAttempt >= 3) previewRetry.Restart();
                 ResetStats();
                 return;
             }
             var stream = video;
-            if (stream.FirstFrameMs >= 0) soundReady = true;
+            if (stream.FirstFrameMs >= 0) {
+                videoFeedback = stream.Feedback;
+                if (previewRetry.IsRunning) {
+                    ResetStats();
+                    At<TextBlock>("TargetRate").Text = targetFps + " fps";
+                }
+                previewRetry.Reset();
+                soundReady = true;
+            }
             UpdateSound();
             UpdateRates(Interlocked.Read(ref stream.Frames), Interlocked.Read(ref stream.Bytes));
             if (stream.FirstFrameMs >= 0) At<TextBlock>("FrameTime").Text = stream.FirstFrameMs + " ms";

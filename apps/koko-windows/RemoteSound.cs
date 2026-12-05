@@ -53,6 +53,7 @@ namespace KoKo.WindowsApp
 
         async Task PlaySound()
         {
+            int reconnects = 0;
             // A rapid mute/unmute must finish releasing the host's old audio slot first.
             while (soundWanted && !ending) {
                 using (var stopping = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token)) {
@@ -62,13 +63,24 @@ namespace KoKo.WindowsApp
                         return current == null ? null : current.Clock;
                     });
                     sound = stream;
+                    int retryDelay = 0;
                     try {
                         await Task.Run(() => stream.Receive(key, hostId, address, stopping.Token));
                     } catch (Exception error) {
                         if (!stopping.IsCancellationRequested) {
-                            soundWanted = false; soundError = error.Message;
+                            if (error is System.IO.EndOfStreamException && reconnects < 3) {
+                                sound = null;
+                                retryDelay = 500 << reconnects++;
+                            } else {
+                                soundWanted = false; soundError = error.Message;
+                            }
                         }
-                    } finally { soundCancel = null; sound = null; }
+                    }
+                    if (retryDelay != 0) {
+                        try { await Task.Delay(retryDelay, stopping.Token); }
+                        catch (OperationCanceledException) { }
+                    }
+                    soundCancel = null; sound = null;
                 }
             }
             UpdateSound();
