@@ -1,4 +1,4 @@
-use super::{Encoder, Foundation, VideoCodec};
+use super::{Encoder, Foundation, Rate, VideoCodec};
 use crate::windows::{CaptureThread, frame::create_device};
 use std::{ffi::c_void, thread, time::Instant};
 use windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::*};
@@ -51,10 +51,18 @@ fn hevc_1080p240_hardware_throughput() {
 
     let mut results = Vec::new();
     for paced in [true, false] {
-        let mut encoder =
-            Encoder::hardware(&device, VideoCodec::Hevc, (width, height), 240, 73_000_000)
-                .unwrap()
-                .expect("no HEVC hardware encoder accepted 1920×1080 at 240 fps");
+        let mut encoder = Encoder::hardware(
+            &device,
+            VideoCodec::Hevc,
+            (width, height),
+            Rate {
+                fps: 240,
+                bitrate: 73_000_000,
+                gop: 480,
+            },
+        )
+        .unwrap()
+        .expect("no HEVC hardware encoder accepted 1920×1080 at 240 fps");
         let start = Instant::now();
         let mut submitted = 0usize;
         let mut received = 0usize;

@@ -8,7 +8,6 @@ use windows::{
             Dxgi::{Common::*, *},
             Gdi::HMONITOR,
         },
-        System::Performance::QueryPerformanceFrequency,
         UI::WindowsAndMessaging::{
             CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo,
         },
@@ -20,7 +19,6 @@ pub(super) struct Capture {
     output: IDXGIOutputDuplication,
     pub device: ID3D11Device,
     pub size: (u32, u32),
-    frequency: i64,
     pointer: Option<POINT>,
     pointer_surface: Option<(ID3D11Texture2D, IDXGISurface1)>,
 }
@@ -29,7 +27,6 @@ pub(super) struct Frame {
     // The desktop surface is valid only while we own the acquired frame.
     _lease: FrameLease,
     pub texture: ID3D11Texture2D,
-    pub timestamp: i64,
 }
 
 struct FrameLease(IDXGIOutputDuplication);
@@ -51,13 +48,10 @@ impl Capture {
         let device = create_device(Some(&adapter), true)?;
         let output = unsafe { output.DuplicateOutput(&device)? };
         let mode = unsafe { output.GetDesc() }.ModeDesc;
-        let mut frequency = 0;
-        unsafe { QueryPerformanceFrequency(&mut frequency)? };
         Ok(Self {
             output,
             device,
             size: (mode.Width, mode.Height),
-            frequency,
             pointer: None,
             pointer_surface: None,
         })
@@ -90,12 +84,9 @@ impl Capture {
         if let Some(point) = self.pointer {
             texture = self.with_pointer(&texture, point)?;
         }
-        let tick = info.LastPresentTime.max(info.LastMouseUpdateTime);
-        let timestamp = (i128::from(tick) * 10_000_000 / i128::from(self.frequency)) as i64;
         Ok(Some(Frame {
             _lease: lease,
             texture,
-            timestamp,
         }))
     }
 

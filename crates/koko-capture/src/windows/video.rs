@@ -1,10 +1,13 @@
 use super::{
     duplication, frame,
-    video_encoder::{Encoder, Foundation, VideoCodec},
+    video_encoder::{Encoder, Foundation, Rate, VideoCodec},
     video_pixels::VideoPixels,
 };
-use crate::image_geometry::scaled_size;
-use std::time::{Duration, Instant};
+use crate::{frame_clock::FrameClock, image_geometry::scaled_size};
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 use windows::{
     Graphics::Capture::Direct3D11CaptureFrame,
     Win32::{
@@ -25,7 +28,15 @@ pub struct VideoOptions {
     pub fps: u16,
     pub hevc: bool,
     pub cursor: bool,
+    /// The controller acknowledges frames and asks for a key frame when it loses one, so
+    /// periodic key frames, which are large and arrive in a burst, can be rare.
+    pub feedback: bool,
 }
+
+/// How often to collect output while the hardware encoder works on a frame.
+const OUTPUT_POLL: Duration = Duration::from_millis(1);
+/// How long to wait at a time for a still screen to change.
+const STILL_WAIT: Duration = Duration::from_millis(120);
 
 pub struct VideoCapture {
     source: Source,
@@ -36,10 +47,8 @@ pub struct VideoCapture {
     nv12: Vec<u8>,
     size: (u32, u32),
     started: Instant,
-    pacer: FramePacer,
-    key_needed: bool,
-    last_key_request: Instant,
-    have_frame: bool,
+    clock: FrameClock,
+    key_seconds: u32,
     pub bitrate: u32,
     pub fps: u32,
     pub cursor: bool,
@@ -92,13 +101,6 @@ enum DesktopFrame {
 }
 
 impl DesktopFrame {
-    fn timestamp(&self) -> Result<i64> {
-        match self {
-            Self::Wgc(frame) => Ok(frame.SystemRelativeTime()?.Duration),
-            Self::Dxgi(frame) => Ok(frame.timestamp),
-        }
-    }
-
     fn texture(&self, desktop_size: (u32, u32)) -> Result<(ID3D11Texture2D, (u32, u32))> {
         match self {
             Self::Wgc(frame) => {
@@ -122,35 +124,6 @@ impl Drop for DesktopFrame {
     }
 }
 
-struct FramePacer {
-    period: i64,
-    next: Option<i64>,
-}
-
-impl FramePacer {
-    fn new(fps: u32) -> Self {
-        Self {
-            period: 10_000_000 / i64::from(fps),
-            next: None,
-        }
-    }
-
-    fn ready(&self, captured_at: i64) -> bool {
-        // A display update can land early on a nearby vblank. Keep the target
-        // schedule, giving it room to absorb that jitter without dropping a frame.
-        self.next
-            .is_none_or(|next| captured_at >= next - self.period / 4)
-    }
-
-    fn submitted(&mut self, captured_at: i64) {
-        let slot = self
-            .next
-            .filter(|&next| captured_at < next + self.period)
-            .unwrap_or(captured_at);
-        self.next = Some(slot + self.period);
-    }
-}
-
 impl VideoCapture {
     pub(super) fn open(
         monitor: HMONITOR,
@@ -164,6 +137,7 @@ impl VideoCapture {
         let (width, height) = ((width & !1).max(2), (height & !1).max(2));
         let size = (width, height);
         let foundation = Foundation::start()?;
+        let key_seconds = if options.feedback { 10 } else { 2 };
         let requested = u32::from(options.fps);
         // Windows can report 59 or 119 for fractional rates in the 60/120 Hz modes.
         let requested = refresh_hz
@@ -176,15 +150,19 @@ impl VideoCapture {
                 .into_iter()
                 .filter(|&rate| rate < requested),
         );
-        for rate in rates {
+        for fps in rates {
             for codec in codecs
                 .into_iter()
                 .filter(|&codec| options.hevc || codec == VideoCodec::H264)
             {
-                let bitrate = target_bitrate(size, rate, options.quality, codec);
-                match Encoder::hardware(source.device(), codec, size, rate, bitrate) {
+                let rate = Rate {
+                    fps,
+                    bitrate: target_bitrate(size, fps, options.quality, codec),
+                    gop: key_seconds * fps,
+                };
+                match Encoder::hardware(source.device(), codec, size, rate) {
                     Ok(Some(encoder)) => {
-                        hardware = Some((encoder, codec, rate, bitrate));
+                        hardware = Some((encoder, codec, rate));
                         break;
                     }
                     Ok(None) => {}
@@ -195,20 +173,19 @@ impl VideoCapture {
                 break;
             }
         }
-        let (encoder, codec, fps, bitrate) = if let Some(hardware) = hardware {
+        let (encoder, codec, rate) = if let Some(hardware) = hardware {
             hardware
         } else {
             let fps = requested.min(60);
             let codec = VideoCodec::H264;
-            let bitrate = target_bitrate(size, fps, options.quality, codec);
-            (
-                Encoder::new(width, height, fps, bitrate)?,
-                codec,
+            let rate = Rate {
                 fps,
-                bitrate,
-            )
+                bitrate: target_bitrate(size, fps, options.quality, codec),
+                gop: key_seconds * fps,
+            };
+            (Encoder::new(width, height, rate)?, codec, rate)
         };
-        let pixels = VideoPixels::new(source.device(), source_size, (width, height), fps)?;
+        let pixels = VideoPixels::new(source.device(), source_size, (width, height), rate.fps)?;
         let started = Instant::now();
         Ok(Self {
             source,
@@ -219,12 +196,10 @@ impl VideoCapture {
             nv12: Vec::new(),
             size,
             started,
-            pacer: FramePacer::new(fps),
-            key_needed: false,
-            last_key_request: started,
-            have_frame: false,
-            bitrate,
-            fps,
+            clock: FrameClock::new(rate.fps, Duration::from_secs(key_seconds.into()), started),
+            key_seconds,
+            bitrate: rate.bitrate,
+            fps: rate.fps,
             cursor: options.cursor,
             quality: options.quality,
         })
@@ -249,9 +224,28 @@ impl VideoCapture {
         }
     }
 
-    pub fn next(&mut self, force_key: bool) -> Result<Vec<Vec<u8>>> {
-        self.key_needed |= force_key;
-        match self.capture_frame() {
+    /// Changes the encoder's bitrate while it runs, as flow control does on a congested link.
+    pub fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
+        self.encoder.set_bitrate(bitrate)?;
+        self.bitrate = bitrate;
+        Ok(())
+    }
+
+    /// Waits a moment for the screen and the encoder, then returns the access units the encoder
+    /// produced. While the screen changes a frame is due every `1 / fps`: the newest picture, or
+    /// the last one again, so the controller's picture advances evenly whatever the screen's own
+    /// rate. `admit(fresh, encoding)` decides whether a due frame is sent, given whether the
+    /// picture changed since the last frame and how many frames the encoder still holds; a fresh
+    /// picture refused waits for the next frame. `key_request` asks for a key frame.
+    pub fn next(
+        &mut self,
+        key_request: bool,
+        admit: impl FnOnce(bool, u32) -> bool,
+    ) -> Result<Vec<Vec<u8>>> {
+        if key_request {
+            self.clock.request_key(Instant::now());
+        }
+        match self.capture_frame(admit) {
             Err(error) if self.encoder.is_hardware() => {
                 eprintln!(
                     "Hardware {:?} failed; continuing with the system H.264 encoder: {error}",
@@ -260,53 +254,69 @@ impl VideoCapture {
                 self.codec = VideoCodec::H264;
                 self.fps = self.fps.min(60);
                 self.bitrate = target_bitrate(self.size, self.fps, self.quality, self.codec);
-                self.encoder = Encoder::new(self.size.0, self.size.1, self.fps, self.bitrate)?;
-                self.pacer = FramePacer::new(self.fps);
-                self.key_needed = true;
+                self.encoder = Encoder::new(
+                    self.size.0,
+                    self.size.1,
+                    Rate {
+                        fps: self.fps,
+                        bitrate: self.bitrate,
+                        gop: self.key_seconds * self.fps,
+                    },
+                )?;
+                self.clock.set_rate(self.fps);
+                // The new encoder starts over with a key frame of the current picture.
+                self.clock.resend(Instant::now());
                 Ok(Vec::new())
             }
             result => result,
         }
     }
 
-    fn capture_frame(&mut self) -> Result<Vec<Vec<u8>>> {
+    fn capture_frame(&mut self, admit: impl FnOnce(bool, u32) -> bool) -> Result<Vec<Vec<u8>>> {
         let mut output = self.encoder.poll()?;
         if !output.is_empty() {
             return Ok(output);
         }
-        let wait = if self.encoder.has_pending_output() {
-            Duration::from_millis(2)
+        let deadline = self.clock.deadline();
+        let pending = self.encoder.in_flight() > 0;
+        let wait = if deadline.is_some() || pending {
+            let mut sleep = deadline.map_or(OUTPUT_POLL, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+            if pending {
+                sleep = sleep.min(OUTPUT_POLL);
+            }
+            // A sleep uses a high-resolution timer. A wait with a timeout, such as for the next
+            // screen update, is rounded up to the system timer tick, by default 15.6 ms.
+            if !sleep.is_zero() {
+                thread::sleep(sleep);
+            }
+            Duration::ZERO
         } else {
-            Duration::from_millis(120)
+            STILL_WAIT
         };
         if let Some(frame) = self.source.next(wait)? {
-            // Hardware input credits can arrive while WGC waits for the next frame.
-            if !self.encoder.can_submit() {
-                output.extend(self.encoder.poll()?);
-            }
-            // WGC timestamps reflect when the frame was captured, independent of
-            // encoder wakeups and scheduling delays on this worker.
-            let captured_at = frame.timestamp()?;
-            if !self.encoder.can_submit() || !self.pacer.ready(captured_at) {
-                return Ok(output);
-            }
             let (texture, size) = frame.texture(self.source.size())?;
             self.pixels.convert(&texture, size)?;
             drop(texture);
             drop(frame);
-            self.have_frame = true;
-            self.pacer.submitted(captured_at);
-        } else if !self.key_needed || !self.have_frame || !self.encoder.can_submit() {
-            return Ok(output);
+            self.clock.changed(Instant::now());
         }
         let now = Instant::now();
-        let timestamp = (now.duration_since(self.started).as_nanos() / 100) as i64;
-        // Drivers count GOP length in samples even when the desktop updates below the target FPS.
-        let force_key = std::mem::take(&mut self.key_needed)
-            || now.duration_since(self.last_key_request) >= Duration::from_secs(2);
-        if force_key {
-            self.last_key_request = now;
+        let Some(slot) = self.clock.due(now) else {
+            return Ok(output);
+        };
+        // Hardware input credits can arrive while the worker sleeps.
+        if !self.encoder.can_submit() {
+            output.extend(self.encoder.poll()?);
         }
+        if !self.encoder.can_submit() || !admit(slot.fresh, self.encoder.in_flight()) {
+            self.clock.skip(now);
+            return Ok(output);
+        }
+        let force_key = self.clock.send(now);
+        // Stamped when due rather than when captured, so the frames are evenly spaced.
+        let timestamp = (slot.time.duration_since(self.started).as_nanos() / 100) as i64;
         let encoded = if self.encoder.is_hardware() {
             let texture = self.pixels.encoder_texture()?;
             self.encoder.encode_texture(
@@ -316,7 +326,10 @@ impl VideoCapture {
                 force_key,
             )?
         } else {
-            self.pixels.read(&mut self.nv12)?;
+            // A repeated frame encodes the picture already read back.
+            if slot.fresh || self.nv12.is_empty() {
+                self.pixels.read(&mut self.nv12)?;
+            }
             self.encoder.encode(&self.nv12, timestamp, force_key)?
         };
         output.extend(encoded);
@@ -331,40 +344,4 @@ fn target_bitrate((width, height): (u32, u32), fps: u32, quality: u8, codec: Vid
     };
     (u64::from(width) * u64::from(height) * u64::from(fps) * u64::from(quality) / factor)
         .clamp(1_500_000, 80_000_000) as u32
-}
-
-#[cfg(test)]
-mod tests {
-    use super::FramePacer;
-
-    #[test]
-    fn keeps_near_sixty_hertz_updates_with_vblank_jitter() {
-        let mut pacer = FramePacer::new(60);
-        for index in 0..600 {
-            // Alternate slightly early and late arrivals at 59.94 Hz.
-            let jitter = if index % 2 == 0 { 0 } else { -35_000 };
-            let time = index * 166_834 + jitter;
-            assert!(pacer.ready(time), "frame {index} was dropped");
-            pacer.submitted(time);
-        }
-    }
-
-    #[test]
-    fn caps_high_refresh_capture_and_resumes_after_idle() {
-        let mut pacer = FramePacer::new(60);
-        let accepted = (0..1_650)
-            .map(|index| index * 10_000_000 / 165)
-            .filter(|&time| {
-                let ready = pacer.ready(time);
-                if ready {
-                    pacer.submitted(time);
-                }
-                ready
-            })
-            .count();
-        assert!((600..=601).contains(&accepted), "{accepted} frames");
-        assert!(pacer.ready(200_000_000));
-        pacer.submitted(200_000_000);
-        assert!(!pacer.ready(200_060_000));
-    }
 }

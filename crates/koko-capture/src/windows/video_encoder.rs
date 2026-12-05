@@ -56,6 +56,15 @@ impl Drop for Foundation {
     }
 }
 
+/// What an encoder aims for.
+#[derive(Clone, Copy)]
+pub(super) struct Rate {
+    pub fps: u32,
+    pub bitrate: u32,
+    /// The most frames between key frames.
+    pub gop: u32,
+}
+
 pub(super) struct Encoder {
     transform: IMFTransform,
     codec: ICodecAPI,
@@ -94,25 +103,18 @@ fn set_u32(codec: &ICodecAPI, key: &GUID, value: u32) -> Result<()> {
 }
 
 impl Encoder {
-    pub fn new(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self> {
+    /// The system's software H.264 encoder.
+    pub fn new(width: u32, height: u32, rate: Rate) -> Result<Self> {
         let transform =
             unsafe { CoCreateInstance(&CMSH264EncoderMFT, None, CLSCTX_INPROC_SERVER)? };
-        Self::configure(
-            transform,
-            None,
-            VideoCodec::H264,
-            (width, height),
-            fps,
-            bitrate,
-        )
+        Self::configure(transform, None, VideoCodec::H264, (width, height), rate)
     }
 
     pub fn hardware(
         device: &ID3D11Device,
         format: VideoCodec,
         size: (u32, u32),
-        fps: u32,
-        bitrate: u32,
+        rate: Rate,
     ) -> Result<Option<Self>> {
         let mut entries = ptr::null_mut();
         let mut count = 0;
@@ -138,7 +140,7 @@ impl Encoder {
                 .collect();
             CoTaskMemFree(Some(entries.cast()));
             for activation in activations {
-                match Self::activate_hardware(device, &activation, format, size, fps, bitrate) {
+                match Self::activate_hardware(device, &activation, format, size, rate) {
                     Ok(Some(encoder)) => return Ok(Some(encoder)),
                     Ok(None) => {}
                     Err(error) => {
@@ -156,8 +158,7 @@ impl Encoder {
         activation: &IMFActivate,
         format: VideoCodec,
         size: (u32, u32),
-        fps: u32,
-        bitrate: u32,
+        rate: Rate,
     ) -> Result<Option<Self>> {
         unsafe {
             let multithread: ID3D11Multithread = device.GetImmediateContext()?.cast()?;
@@ -179,8 +180,7 @@ impl Encoder {
                 needs_input: 0,
                 in_flight: 0,
             };
-            let mut encoder =
-                Self::configure(transform, Some(hardware), format, size, fps, bitrate)?;
+            let mut encoder = Self::configure(transform, Some(hardware), format, size, rate)?;
             let deadline = Instant::now() + Duration::from_millis(400);
             while Instant::now() < deadline {
                 encoder.poll()?;
@@ -198,8 +198,7 @@ impl Encoder {
         hardware: Option<Hardware>,
         format: VideoCodec,
         (width, height): (u32, u32),
-        fps: u32,
-        bitrate: u32,
+        Rate { fps, bitrate, gop }: Rate,
     ) -> Result<Self> {
         unsafe {
             let codec: ICodecAPI = transform.cast()?;
@@ -221,7 +220,7 @@ impl Encoder {
                 eAVEncCommonRateControlMode_CBR.0 as u32,
             );
             let _ = set_u32(&codec, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-            let _ = set_u32(&codec, &CODECAPI_AVEncMPVGOPSize, 2 * fps);
+            let _ = set_u32(&codec, &CODECAPI_AVEncMPVGOPSize, gop);
 
             let output = media_type(&format.subtype(), width, height, fps)?;
             output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
@@ -265,10 +264,16 @@ impl Encoder {
             .is_none_or(|hardware| hardware.needs_input > 0)
     }
 
-    pub fn has_pending_output(&self) -> bool {
+    /// Frames submitted to the hardware encoder whose output has not come back yet.
+    pub fn in_flight(&self) -> u32 {
         self.hardware
             .as_ref()
-            .is_some_and(|hardware| hardware.in_flight > 0)
+            .map_or(0, |hardware| hardware.in_flight)
+    }
+
+    /// Changes the bitrate of the running encoder, which applies it from the next frame.
+    pub fn set_bitrate(&self, bitrate: u32) -> Result<()> {
+        set_u32(&self.codec, &CODECAPI_AVEncCommonMeanBitRate, bitrate)
     }
 
     pub fn encode(

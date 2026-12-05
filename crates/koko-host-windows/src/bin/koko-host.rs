@@ -337,11 +337,11 @@ mod console {
                                         fps,
                                         hevc,
                                         cursor: cursor.unwrap_or(false),
+                                        feedback,
                                     };
                                     match video::start(
                                         request.video_socket.as_deref().unwrap_or_default(),
                                         options,
-                                        feedback,
                                     ) {
                                         Ok(()) => RemoteReply::Ok,
                                         Err(error) => {

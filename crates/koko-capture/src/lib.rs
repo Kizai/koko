@@ -21,6 +21,8 @@ pub fn check_screen_recording_permission(request: bool) -> bool {
 }
 
 #[cfg(any(windows, test))]
+mod frame_clock;
+#[cfg(any(windows, test))]
 mod image_geometry;
 
 #[cfg(windows)]

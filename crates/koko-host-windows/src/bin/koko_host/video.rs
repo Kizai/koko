@@ -1,29 +1,33 @@
 use super::media::{self, Feedback, Records, record};
 use koko_capture::windows::{CaptureThread, VideoCapture, VideoCodec, VideoOptions};
+use koko_host_windows::video_flow::VideoFlow;
 use koko_proto::{VIDEO_FRAME_KEY, VIDEO_SEQUENCED_FRAME, VIDEO_STREAM_INFO};
-use std::{io, sync::atomic::Ordering, thread, time::Duration};
+use std::{error::Error, io, sync::atomic::Ordering, time::Instant};
 
-pub(super) fn start(pipe: &str, options: VideoOptions, acknowledged: bool) -> io::Result<()> {
+/// A frame record without a sequence number, for controllers without feedback.
+const VIDEO_FRAME: u8 = 2;
+
+pub(super) fn start(pipe: &str, options: VideoOptions) -> io::Result<()> {
     media::serve(
         pipe,
         "koko-video",
         2,
         "video_capture_failed",
-        move |state, send| encode(options, acknowledged, state, send),
+        move |state, send| encode(options, state, send),
     )
 }
 
-fn encode(
-    options: VideoOptions,
-    acknowledged: bool,
-    state: &Feedback,
-    send: &Records,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn encode(options: VideoOptions, state: &Feedback, send: &Records) -> Result<(), Box<dyn Error>> {
     let capture = CaptureThread::new()?;
     let mut video = capture
         .video(options)
         .map_err(|error| format!("capture setup: {error:?}"))?;
-    if acknowledged && !record(send, VIDEO_STREAM_INFO, &stream_info(&video)?) {
+    // A controller with feedback acknowledges every frame, which paces the stream and sets its
+    // bitrate (see "视频反馈与流控" in docs/architecture.md).
+    let mut flow = options
+        .feedback
+        .then(|| VideoFlow::new(video.fps, video.bitrate, Instant::now()));
+    if flow.is_some() && !record(send, VIDEO_STREAM_INFO, &stream_info(&video)?) {
         return Ok(());
     }
     let mut hardware = video.is_hardware();
@@ -34,19 +38,37 @@ fn encode(
     {
         return Ok(());
     }
-    let mut sequence = 0u32;
+    let mut bitrate_fixed = false;
     while !state.closed.load(Ordering::Relaxed) {
-        // A stalled receiver must not accumulate encoded frames over the network.
-        if acknowledged && sequence.wrapping_sub(state.received.load(Ordering::Relaxed)) >= 8 {
-            thread::sleep(Duration::from_millis(2));
-            continue;
+        if let Some(bitrate) = flow.as_mut().and_then(VideoFlow::take_bitrate_change) {
+            if let Err(error) = video.set_bitrate(bitrate)
+                && !std::mem::replace(&mut bitrate_fixed, true)
+            {
+                eprintln!("The video encoder keeps its bitrate: {error}");
+            }
+            // The controller's network panel shows the bitrate the host aims for.
+            let info = serde_json::to_vec(&serde_json::json!({ "bitrate": bitrate }))?;
+            if !record(send, VIDEO_STREAM_INFO, &info) {
+                return Ok(());
+            }
         }
-        let force = state.key.swap(false, Ordering::Relaxed);
-        let access_units = video.next(force)?;
+        let key_request = state.key.swap(false, Ordering::Relaxed);
+        let access_units = video.next(key_request, |fresh, encoding| {
+            let Some(flow) = flow.as_mut() else {
+                return true;
+            };
+            if let Some((sequence, arrived)) = state.take_ack() {
+                flow.acknowledge(sequence, arrived);
+            }
+            flow.admits(Instant::now(), encoding as usize, fresh)
+        })?;
         if hardware != video.is_hardware() {
             hardware = video.is_hardware();
-            if acknowledged && !record(send, VIDEO_STREAM_INFO, &stream_info(&video)?) {
-                return Ok(());
+            if let Some(flow) = flow.as_mut() {
+                flow.restart(video.fps, video.bitrate);
+                if !record(send, VIDEO_STREAM_INFO, &stream_info(&video)?) {
+                    return Ok(());
+                }
             }
             format = Format::new(video.codec());
             if let Some(header) = format.update(&annex_b(&video.header()?))
@@ -65,37 +87,31 @@ fn encode(
             if !format.ready() {
                 continue;
             }
-            let mut payload = Vec::with_capacity(access_unit.len() + 5);
-            if acknowledged {
-                payload.extend_from_slice(&sequence.to_be_bytes());
-                payload.push(if units.iter().any(|unit| format.keyframe(unit)) {
-                    VIDEO_FRAME_KEY
-                } else {
-                    0
-                });
-            }
-            let start = payload.len();
+            // Room for the sequence number and key flag, filled in once the frame is complete.
+            let header = if flow.is_some() { 5 } else { 0 };
+            let mut payload = vec![0; header];
+            payload.reserve(access_unit.len());
             for unit in units
-                .into_iter()
+                .iter()
                 .filter(|unit| format.parameter_slot(unit).is_none())
             {
                 push_nal(&mut payload, unit);
             }
-            if payload.len() == start {
+            if payload.len() == header {
                 continue;
             }
-            if !record(
-                send,
-                if acknowledged {
-                    VIDEO_SEQUENCED_FRAME
-                } else {
-                    2
-                },
-                &payload,
-            ) {
+            let kind = if let Some(flow) = flow.as_mut() {
+                payload[..4].copy_from_slice(&flow.send(Instant::now()).to_be_bytes());
+                if units.iter().any(|unit| format.keyframe(unit)) {
+                    payload[4] = VIDEO_FRAME_KEY;
+                }
+                VIDEO_SEQUENCED_FRAME
+            } else {
+                VIDEO_FRAME
+            };
+            if !record(send, kind, &payload) {
                 return Ok(());
             }
-            sequence = sequence.wrapping_add(1);
         }
     }
     Ok(())

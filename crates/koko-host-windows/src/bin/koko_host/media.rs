@@ -7,10 +7,11 @@ use std::{
     error::Error,
     io,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::Instant,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -22,8 +23,19 @@ pub(super) struct Feedback {
     /// The daemon closed the pipe: the controller left or the subscription was replaced.
     pub closed: AtomicBool,
     pub key: AtomicBool,
-    /// One past the newest sequence number the controller acknowledged.
-    pub received: AtomicU32,
+    /// The newest acknowledgement not yet taken, and when it arrived.
+    ack: Mutex<Option<(u32, Instant)>>,
+}
+
+impl Feedback {
+    /// The newest sequence number the controller acknowledged since the last call, and when the
+    /// acknowledgement arrived. It covers every earlier frame, so older ones add nothing.
+    pub fn take_ack(&self) -> Option<(u32, Instant)> {
+        self.ack
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
 }
 
 pub(super) type Records = mpsc::Sender<Vec<u8>>;
@@ -44,7 +56,7 @@ pub(super) fn serve(
     let state = Arc::new(Feedback {
         closed: AtomicBool::new(false),
         key: AtomicBool::new(false),
-        received: AtomicU32::new(0),
+        ack: Mutex::new(None),
     });
     let worker_state = state.clone();
     let label = name.to_owned();
@@ -79,9 +91,10 @@ async fn read_feedback(input: &mut (impl AsyncRead + Unpin), state: &Feedback) {
         }
         match header[4] {
             FEEDBACK_ACK => match input.read_u32().await {
-                Ok(sequence) => state
-                    .received
-                    .store(sequence.wrapping_add(1), Ordering::Relaxed),
+                Ok(sequence) => {
+                    *state.ack.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some((sequence, Instant::now()));
+                }
                 Err(_) => break,
             },
             FEEDBACK_KEY_FRAME => state.key.store(true, Ordering::Relaxed),

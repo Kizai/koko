@@ -5,6 +5,7 @@ pub mod audio;
 mod command;
 mod process;
 mod protocol;
+pub mod video_flow;
 
 pub use command::{CodeMode, Command, HelpAnswer};
 pub use process::{DesktopBackend, Host};

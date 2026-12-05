@@ -72,7 +72,6 @@ fn stream(
         return Ok(());
     }
     let mut pacing = AudioPacing::new(Instant::now());
-    let mut acknowledged = 0;
     let mut sequence = 0u32;
     let mut next_clock = i64::MIN;
     let mut samples = Vec::new();
@@ -93,10 +92,8 @@ fn stream(
         let units = encoder.encode(&samples, time)?;
         samples.clear();
         let now = Instant::now();
-        let received = state.received.load(Ordering::Relaxed);
-        if received != acknowledged {
-            acknowledged = received;
-            pacing.acknowledged(now);
+        if let Some((_, arrived)) = state.take_ack() {
+            pacing.acknowledged(arrived);
         }
         for (time, unit) in units {
             if unit.is_empty() {

@@ -95,7 +95,8 @@ impl Capture {
             pool: Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &winrt,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                if video { 2 } else { 1 },
+                // Room for the updates that arrive between two video frames.
+                if video { 3 } else { 1 },
                 size,
             )?,
             token: None,
@@ -138,8 +139,8 @@ impl Capture {
                 frame
             }
         };
-        // With two buffers, prefer the newer frame if both arrived before the worker ran.
-        if let Some(newer) = self.try_next()? {
+        // Only the newest of the updates that arrived since the last call counts.
+        while let Some(newer) = self.try_next()? {
             let _ = current.Close();
             current = newer;
         }
