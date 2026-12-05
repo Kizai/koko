@@ -198,7 +198,7 @@ struct KokoSettingsView: View {
                     }
                 case .advanced:
                     advancedToggle("增强连接", "连接未建立时重试握手。", $enhancedConnections)
-                    advancedToggle("流畅度增强", "网络延迟升高时降低自动画质和自适应分辨率。", $adaptiveStreaming)
+                    advancedToggle("流畅度增强", "带宽不足时降低自动画质和自适应分辨率；手动选择的分辨率不受影响。", $adaptiveStreaming)
                     advancedToggle("局域网优先", "先尝试同一子网的地址，再尝试邀请中的其他地址。", $preferLAN)
                     advancedToggle("跨系统键位映射", "Windows 控制此 Mac 时，Ctrl 对应 ⌘，Win 对应 Control，Alt 对应 Option。", $mapWindowsModifiers)
                 case .about:

@@ -603,6 +603,9 @@ final class LocalConnection: ObservableObject {
     private var frameChannel: RemoteChannel?
     let videoSurface = VideoSurface()
     private var videoLatency = StreamLatency()
+    private var videoBandwidth = StreamBandwidth()
+    /// Whether this host reports its bitrate; older hosts fall back to the RTT rule.
+    private var reportsBitrate = false
     private var videoSettings: VideoSettings?
     private var videoReceiver: VideoReceiver?
     private var videoTask: Task<Void, Never>?
@@ -1536,7 +1539,7 @@ final class LocalConnection: ObservableObject {
             let adaptive = UserDefaults.standard.object(forKey: "adaptiveStreaming") as? Bool ?? true
             if supportsVideo {
                 syncAudio(session)
-                let constrained = adaptive && videoLatency.constrained
+                let constrained = adaptive && (reportsBitrate ? videoBandwidth.constrained : videoLatency.constrained)
                 let edge = frameResolution == .automatic
                     ? (constrained ? 1600 : max(2560, min(4096, (viewportEdge / 128) * 128)))
                     : frameResolution.rawValue
@@ -1647,6 +1650,9 @@ final class LocalConnection: ObservableObject {
         var direct: Bool?
         var failure = "capture_failed"
         var awaitingKeyFrame = false
+        var startBitrate: Int?
+        var latestBitrate: Int?
+        videoBandwidth.restart()
         do {
             records: while let (kind, bytes) = try await receiver.next() {
                 guard videoReceiver === receiver, !Task.isCancelled else { return }
@@ -1655,6 +1661,10 @@ final class LocalConnection: ObservableObject {
                     if bytes.count == 9 {
                         rtt = bytes.prefix(8).reduce(0) { ($0 << 8) | Int($1) }
                         if let rtt { videoLatency.observe(rtt) }
+                        if let startBitrate, let latestBitrate {
+                            videoBandwidth.observe(target: latestBitrate, start: startBitrate,
+                                                   now: ProcessInfo.processInfo.systemUptime)
+                        }
                         direct = bytes.last == 1
                     }
                 case .error:
@@ -1666,6 +1676,11 @@ final class LocalConnection: ObservableObject {
                     size = try videoSurface.setHEVCFormat(bytes)
                 case .streamInfo:
                     videoSurface.setStreamInfo(bytes)
+                    if let bitrate = try? JSONDecoder().decode(VideoStreamInfo.self, from: bytes).bitrate {
+                        if startBitrate == nil { startBitrate = bitrate }
+                        latestBitrate = bitrate
+                        reportsBitrate = true
+                    }
                     let info = videoSurface.info
                     if videoInfo != info { videoInfo = info }
                 case .audioFormat, .audioFrame:
@@ -2178,6 +2193,8 @@ final class LocalConnection: ObservableObject {
         stopAudio()
         videoSettings = nil
         videoLatency = StreamLatency()
+        videoBandwidth = StreamBandwidth()
+        reportsBitrate = false
         supportsClipboardStream = false
         outboxTask?.cancel()
         outboxTask = nil

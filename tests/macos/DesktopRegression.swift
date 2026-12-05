@@ -118,6 +118,29 @@ struct DesktopRegression {
         else { throw Failure("120 Hz 屏幕应按目标帧率降到 60 fps") }
         guard FramePacer.captureInterval(fps: 60) < CMTime(value: 1, timescale: 60)
         else { throw Failure("采集间隔应短于目标帧间隔，避免系统丢帧") }
+        // Automatic resolution follows bandwidth: a distant link that carries the bitrate keeps
+        // the full picture; only a host forced far below its starting bitrate shrinks it.
+        var bandwidth = StreamBandwidth()
+        var second = 0.0
+        for _ in 0..<60 { second += 1; bandwidth.observe(target: 17_000_000, start: 50_000_000, now: second) }
+        guard !bandwidth.constrained else { throw Failure("带宽足够时高延迟不应降低分辨率") }
+        for target in [8_000_000, 9_000_000, 12_000_000, 8_000_000, 8_000_000] {
+            second += 1; bandwidth.observe(target: target, start: 50_000_000, now: second)
+        }
+        guard !bandwidth.constrained else { throw Failure("码率短暂下跌不应降低分辨率") }
+        second += 1; bandwidth.observe(target: 8_000_000, start: 50_000_000, now: second)
+        guard bandwidth.constrained else { throw Failure("带宽持续不足时应降低分辨率") }
+        bandwidth.restart()
+        for _ in 1..<StreamBandwidth.initialRecovery { second += 1; bandwidth.observe(target: 13_000_000, start: 13_200_000, now: second) }
+        guard bandwidth.constrained else { throw Failure("小画面刚跑满时不应立即恢复分辨率") }
+        second += 1; bandwidth.observe(target: 13_000_000, start: 13_200_000, now: second)
+        guard !bandwidth.constrained else { throw Failure("带宽持续富余时应恢复分辨率") }
+        bandwidth.restart()
+        for _ in 0..<3 { second += 1; bandwidth.observe(target: 5_000_000, start: 50_000_000, now: second) }
+        guard bandwidth.constrained, bandwidth.recoverySamples == StreamBandwidth.initialRecovery * 2 else {
+            throw Failure("恢复后很快又不足时，下次应等待更久再恢复")
+        }
+
         for sample in [70, 95] { latency.observe(sample) }
         for _ in 1..<StreamLatency.recoverySamples { latency.observe(72) }
         guard latency.constrained else { throw Failure("网络恢复前应维持低带宽档位") }

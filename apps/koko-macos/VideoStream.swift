@@ -69,6 +69,42 @@ struct StreamLatency {
     }
 }
 
+/// Chooses the automatic picture size from what the link carries rather than how far away the
+/// host is: a distant link with plenty of bandwidth keeps the full picture. The host starts each
+/// stream at the bitrate its picture needs and lowers it under congestion (see `VideoFlow`), so
+/// the ratio of its current to its starting bitrate says whether the picture fits the link.
+/// One sample a second. A fixed resolution chosen by hand never consults this.
+struct StreamBandwidth {
+    /// The host had to cut the bitrate below this share of what the picture needs.
+    static let enterRatio = 0.2
+    /// The smaller picture runs at nearly its full bitrate, so the link has room to spare.
+    static let recoverRatio = 0.9
+    static let initialRecovery = 20
+    private(set) var constrained = false
+    private(set) var recoverySamples = initialRecovery
+    private var consecutive = 0
+    private var recoveredAt: Double?
+
+    mutating func observe(target: Int, start: Int, now: Double) {
+        guard start > 0 else { return }
+        let ratio = Double(target) / Double(start)
+        let shouldChange = constrained ? ratio >= Self.recoverRatio : ratio < Self.enterRatio
+        consecutive = shouldChange ? consecutive + 1 : 0
+        guard consecutive >= (constrained ? recoverySamples : 3) else { return }
+        consecutive = 0
+        constrained.toggle()
+        if !constrained {
+            recoveredAt = now
+        } else if let recoveredAt, now - recoveredAt < 60 {
+            // The larger picture did not fit after all: wait longer before trying it again.
+            recoverySamples = min(300, recoverySamples * 2)
+        }
+    }
+
+    /// A new stream describes another picture size; earlier samples no longer count.
+    mutating func restart() { consecutive = 0 }
+}
+
 // Each record is a big-endian length followed by a kind byte and its payload.
 enum VideoRecord: UInt8 {
     case format = 1, frame, error, path, audioFormat, audioFrame, syncFrame, hevcFormat, sequencedFrame
